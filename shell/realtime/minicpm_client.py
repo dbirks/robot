@@ -149,26 +149,49 @@ def build_session_init_payload(
     tools: list[dict],
     fc_duplex: bool = True,
     generate_audio: bool = True,
+    sliding_window_mode: str = "kv_surgery",
+    context_max_units: int = 120,
+    text_sink: int = 512,
+    text_sliding_window: int = 4096,
 ) -> dict[str, Any]:
-    """Build the ``session.init`` payload for MiniCPM-o 5.5."""
+    """Build the ``session.init`` payload for MiniCPM-o 5.5.
+
+    In native FC mode, ``llama.cpp-omni`` defaults ``sliding_window_mode`` to
+    ``"off"`` and only accepts ``"off"`` or ``"kv_surgery"`` (``ws_handler.cpp``
+    lines 616-625). Sending ``"kv_surgery"`` prevents the 16K KV cache from
+    filling up and closing the session with ``context_full``.
+    """
     if not fc_duplex:
-        return {
+        payload: dict[str, Any] = {
             "mode": "full_duplex",
             "input_mode": input_mode,
             "system_prompt": instructions,
         }
+        if sliding_window_mode:
+            payload["config"] = {"sliding_window_mode": sliding_window_mode}
+        return payload
     system: dict[str, Any] = {
         "segments": [{"kind": "text", "text": instructions}],
     }
     if tools:
         system["tools"] = [_openai_nested_tool(t) for t in tools]
-    return {
+    payload = {
         "mode": "full_duplex",
         "fc_duplex": True,
         "generate_audio": bool(generate_audio),
         "input_mode": input_mode,
         "system": system,
     }
+    if sliding_window_mode == "kv_surgery":
+        payload["config"] = {
+            "sliding_window_mode": "kv_surgery",
+            "context_max_units": int(context_max_units),
+            "text_sink": int(text_sink),
+            "text_sliding_window": int(text_sliding_window),
+        }
+    elif sliding_window_mode == "off":
+        payload["config"] = {"sliding_window_mode": "off"}
+    return payload
 
 
 def _extract_steps_text(ev: dict) -> str:

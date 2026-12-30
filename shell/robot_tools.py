@@ -226,7 +226,52 @@ def load_sdk_sound(name: str, rate: int = 16000):
     return np.clip(data * 32767.0, -32768, 32767).astype(np.int16)
 
 
-def make_motion_handlers(robot, motion, *, play_sound: Callable[[str], None] | None = None, rng=None, clock=None):
+PEEKABOO_COOLDOWN_S = 5.0  # stops LLM retry storms while peekaboo plays
+
+FOLLOW_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "follow_me",
+            "description": (
+                "Turn smooth local face/head/body tracking on or off so Reachy follows a person "
+                "walking around the room automatically. Use enabled=true to start following "
+                "(optionally pass person='name' to follow a specific learned family member), "
+                "or enabled=false to stop following."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "True to start following, false to stop.",
+                    },
+                    "person": {
+                        "type": "string",
+                        "description": "Optional name of a learned person to follow (empty = anyone closest/largest).",
+                    },
+                },
+                "required": ["enabled"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "look_around",
+            "description": (
+                "Slowly scan the room left, center, and right with both head and base so you can "
+                "see what is around you through the camera."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+]
+
+
+def make_motion_handlers(
+    robot, motion, *, play_sound: Callable[[str], None] | None = None, rng=None, clock=None, follower=None
+):
     """Motion tools on the single MotionOwner. Fire-and-forget: they return
     as soon as the intent is queued; the owner plays it out.
 
@@ -294,10 +339,19 @@ def make_motion_handlers(robot, motion, *, play_sound: Callable[[str], None] | N
         motion.play(shake_animation())
         return {"ok": True, "action": "shake_head"}
 
+    _last_peekaboo_t = [-1e9]
+
     @_guard
     def peekaboo(**_kw: Any) -> dict:
         if err := _ready():
             return err
+        now = clock()
+        if now - _last_peekaboo_t[0] < PEEKABOO_COOLDOWN_S:
+            return {
+                "ok": False,
+                "error": "Already playing peekaboo right now. Do NOT call peekaboo again — just wait and react naturally.",
+                "retry": False,
+            }
         hide_s = rng.uniform(1.0, 4.0)  # the suspense
 
         def sequence(mini) -> None:
@@ -311,8 +365,54 @@ def make_motion_handlers(robot, motion, *, play_sound: Callable[[str], None] | N
 
         _woken()
         if not motion.exclusive("peekaboo", sequence):
-            return {"ok": False, "error": "Busy with another move - wait for it to finish"}
+            return {
+                "ok": False,
+                "error": "Busy with another move right now. Do NOT retry immediately — wait for it to finish.",
+                "retry": False,
+            }
+        _last_peekaboo_t[0] = now
         return {"ok": True, "action": "peekaboo"}
+
+    @_guard
+    def follow_me(enabled: bool = True, person: str = "", **_kw: Any) -> dict:
+        if err := _ready():
+            return err
+        if follower is None:
+            return {"ok": False, "error": "Person follower is not enabled in this mode"}
+        _woken()
+        return follower.set_enabled(bool(enabled), person=str(person or ""))
+
+    @_guard
+    def look_around(**_kw: Any) -> dict:
+        """Slow room scan (head + safe clamped base) so the 1 fps omni camera sees the room."""
+        if err := _ready():
+            return err
+        import math
+
+        def sequence(mini) -> None:
+            steps = [
+                (35.0, 30.0, 1.1),  # sweep left
+                (0.0, 0.0, 1.0),  # pause center
+                (-35.0, -30.0, 1.1),  # sweep right
+                (0.0, 0.0, 1.0),  # back to center
+            ]
+            for head_yaw, body_yaw, dur in steps:
+                mini.goto_target(
+                    head=pose_matrix(pose6(yaw=head_yaw, degrees=True)),
+                    antennas=[-0.1745, 0.1745],
+                    body_yaw=math.radians(body_yaw),
+                    duration=dur,
+                )
+                time.sleep(0.35)
+
+        _woken()
+        if not motion.exclusive("look_around", sequence):
+            return {
+                "ok": False,
+                "error": "Busy with another move right now. Do NOT retry immediately.",
+                "retry": False,
+            }
+        return {"ok": True, "action": "look_around"}
 
     @_guard
     def go_to_sleep(**_kw: Any) -> dict:
@@ -475,11 +575,67 @@ def make_motion_handlers(robot, motion, *, play_sound: Callable[[str], None] | N
         "go_to_sleep": go_to_sleep,
         "play_emotion": play_emotion,
         "dance": dance,
+        "follow_me": follow_me,
+        "look_around": look_around,
     }
 
 
+def make_speaker_volume_handler(speaker):
+    """Adjust ``SpeakerOwner.gain`` directly (fixes direct ALSA hw:N,M where
+    ``wpctl @DEFAULT_SINK@`` changes the laptop speakers instead of Reachy)."""
+    from . import volume as V
+
+    # Allow extra software headroom for quiet TTS voices (e.g. direct ALSA 1.0 = 0 dB
+    # vs PipeWire cubic 1.40^3 = 2.74x amplitude).
+    ALSA_MAX_GAIN = 3.5
+
+    @_guard
+    def set_volume(level: str = "louder", **_kw: Any) -> dict:
+        current = float(speaker.gain)
+        if V.is_read_request(level):
+            return {
+                "ok": True,
+                "volume_percent": round(current * 100),
+                "changed": False,
+                "at_max": current >= ALSA_MAX_GAIN,
+                "at_min": current <= V.MIN_GAIN,
+                "ceiling_percent": round(ALSA_MAX_GAIN * 100),
+            }
+        key = str(level).strip().lower()
+        if key in V.STEPS:
+            target = V.clamp_gain(current * V.STEPS[key], ceiling=ALSA_MAX_GAIN)
+        elif key in V.NAMED:
+            target = V.clamp_gain(V.NAMED[key] * 2.0, ceiling=ALSA_MAX_GAIN)
+        else:
+            parsed = V.parse_level(key)
+            if parsed is None:
+                return {"ok": False, "error": f"Unknown volume level: {level}. Try: louder, quieter, or '150%'"}
+            target = V.clamp_gain(parsed, ceiling=ALSA_MAX_GAIN)
+        speaker.gain = target
+        log.info("speaker gain %.2f -> %.2f (level=%s)", current, target, level)
+        return {
+            "ok": True,
+            "volume_percent": round(target * 100),
+            "previous_percent": round(current * 100),
+            "at_max": target >= ALSA_MAX_GAIN,
+            "at_min": target <= V.MIN_GAIN,
+            "clipping_risk": target > 2.5,
+        }
+
+    return {"set_volume": set_volume}
+
+
 def build_handlers(
-    robot, camera, *, data_dir: Path = Path("data"), motion=None, play_sound=None, memories=None, faces=None
+    robot,
+    camera,
+    *,
+    data_dir: Path = Path("data"),
+    motion=None,
+    play_sound=None,
+    memories=None,
+    faces=None,
+    follower=None,
+    speaker=None,
 ) -> tuple[list[dict], dict]:
     """(TOOLS, handlers) for the router. Never raises: a missing robot SDK or
     legacy package still yields a running shell with fewer tools."""
@@ -496,7 +652,9 @@ def build_handlers(
     handlers.update(make_vision_handlers(camera, data_dir=data_dir, faces=faces))
     # play_emotion stays legacy: it feeds emotion keyframes to
     # motion.queue_animation (the MovementManager-compatible adapter).
-    handlers.update(make_motion_handlers(robot, motion, play_sound=play_sound))
+    handlers.update(make_motion_handlers(robot, motion, play_sound=play_sound, follower=follower))
+    if speaker is not None:
+        handlers.update(make_speaker_volume_handler(speaker))
     tools = list(TOOLS)
     if memories is not None:
         # shell-native memory replaces the legacy `remember` (it needed the
@@ -521,4 +679,7 @@ def build_handlers(
 
     dance_names = {t["function"]["name"] for t in _dances.DANCE_TOOLS}
     tools = [t for t in tools if t.get("function", {}).get("name") not in dance_names] + _dances.DANCE_TOOLS
+    if follower is not None:
+        follow_names = {t["function"]["name"] for t in FOLLOW_TOOL_SCHEMAS}
+        tools = [t for t in tools if t.get("function", {}).get("name") not in follow_names] + FOLLOW_TOOL_SCHEMAS
     return tools, handlers

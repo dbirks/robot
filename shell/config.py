@@ -34,7 +34,8 @@ DEFAULT_MINICPM_INSTRUCTIONS = (
     "text like *laughs*. You can see through your camera when video is active and "
     "you have tools to move your head, nod, shake your head, play peekaboo, express "
     "emotions, dance, check the time, search the web, adjust your volume, sleep, "
-    "remember or recall facts, and learn or identify family members' faces. Use tools "
+    "remember or recall facts, look around the room, follow a person automatically, "
+    "and learn or identify family members' faces. Use tools naturally when asked or "
     "naturally when asked or when helpful, and never claim you did an action without "
     "calling its tool. When a camera recognition update tells you who walked up, "
     "greet them warmly by name. For any question about the time or date, call get_time "
@@ -348,6 +349,7 @@ class ShellConfig:
     preroll_seconds: float = 1.0
     mic_device: str | None = field(default_factory=lambda: _env("REACHY_MIC", "") or None)
     speaker_device: str | None = field(default_factory=lambda: _env("REACHY_SPEAKER", "") or None)
+    speaker_gain: float = field(default_factory=lambda: float(_env("REACHY_SPEAKER_GAIN", "2.0")))
 
     # Motion (shell/motion): one control loop; 50 Hz matches the daemon's
     # own control loop. Lower it if CPU is tight (ADR 0006).

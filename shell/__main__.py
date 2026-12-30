@@ -49,6 +49,7 @@ from .sleep import SleepState, feeds_keyword_spotter, feeds_service, should_auto
 from .tools import ToolRouter, apply_tool_policy
 from .vision import FaceTracker, Greeter, greet_hook
 from .vision.face_greeter import FaceGreeter
+from .vision.person_follower import PersonFollower
 
 log = logging.getLogger("shell")
 
@@ -115,6 +116,7 @@ async def amain(cfg: ShellConfig) -> None:
         device=cfg.speaker_device,
         journal=journal,
         asleep=lambda: sleep.sleeping,  # asleep means the mouth too, not only the ears
+        gain=cfg.speaker_gain if cfg.realtime_backend == "minicpm" else 1.0,
     )
 
     robot = RobotLink(journal)
@@ -173,6 +175,15 @@ async def amain(cfg: ShellConfig) -> None:
         return manager.tool_confidence(name)
 
     faces = _Faces()
+    follower = None
+    if use_minicpm and cfg.minicpm_camera:
+        follower = PersonFollower(
+            camera_stream,
+            motion,
+            faces,
+            journal=journal,
+            should_run=lambda: not sleep.sleeping,
+        )
     tools, handlers = build_handlers(
         robot,
         camera_stream,
@@ -181,6 +192,8 @@ async def amain(cfg: ShellConfig) -> None:
         play_sound=play_sound,
         memories=memories,
         faces=faces,
+        follower=follower,
+        speaker=speaker if use_minicpm else None,
     )
     exclude = cfg.tools_exclude
     if use_minicpm and not cfg.tools_include and not cfg.tools_exclude:
@@ -437,6 +450,8 @@ async def amain(cfg: ShellConfig) -> None:
             should_run=lambda: client.connected and not sleep.sleeping,
         )
         face_greeter.start()
+    if follower is not None:
+        follower.start()
 
     # B3: the proactive greeter. Only built when the environment turns it on, and
     # only streams if the camera is there to stream; InsightFace is loaded lazily by
@@ -636,6 +651,8 @@ async def amain(cfg: ShellConfig) -> None:
             await asyncio.to_thread(greeter.stop)
         if face_greeter is not None:
             await asyncio.to_thread(face_greeter.stop)
+        if follower is not None:
+            await asyncio.to_thread(follower.stop)
         await asyncio.to_thread(camera_stream.stop)
         await asyncio.to_thread(motion.stop)
         await asyncio.to_thread(robot.disconnect)

@@ -45,6 +45,10 @@ class SpeakerOwner:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     playing: bool = False
     level: float = 0.0
+    # Software output gain multiplier applied in _callback (1.0 = unity).
+    # Essential when opening direct ALSA hw:N,M, which bypasses PipeWire's
+    # sink volume (and keeps XMOS hardware AEC direct at 16 kHz).
+    gain: float = 1.0
     # `asleep` is a live predicate (the shell passes shell/sleep.SleepState), not a
     # copy: being asleep has to mean the mouth is off too, not only the ears. Measured
     # 2026-10-12 23:09: the sleep tool returned {"ok": true, "action": "sleeping"}, the
@@ -180,6 +184,10 @@ class SpeakerOwner:
                     break
             self.playing = bool(self._q) or written > 0
         if written:
+            g = float(self.gain)
+            if g != 1.0:
+                scaled = outdata[:written, 0].astype(np.float32) * g
+                outdata[:written, 0] = np.clip(np.round(scaled), -32768.0, 32767.0).astype(np.int16)
             self.level = float(np.sqrt(np.mean((outdata[:written, 0].astype(np.float32) / 32768.0) ** 2)))
             if self.tap is not None:
                 try:

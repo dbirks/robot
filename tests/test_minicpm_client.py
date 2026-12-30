@@ -114,9 +114,14 @@ def test_session_init_payload_fc_vs_plain():
     assert fc["input_mode"] == "omni"
     assert fc["system"]["segments"] == [{"kind": "text", "text": "Hi Reachy"}]
     assert fc["system"]["tools"] == [tool]
+    assert fc["config"]["sliding_window_mode"] == "kv_surgery"
+    assert fc["config"]["context_max_units"] == 120
 
     plain = build_session_init_payload(instructions="Hi", input_mode="audio", tools=[tool], fc_duplex=False)
-    assert plain == {"mode": "full_duplex", "input_mode": "audio", "system_prompt": "Hi"}
+    assert plain["mode"] == "full_duplex"
+    assert plain["input_mode"] == "audio"
+    assert plain["system_prompt"] == "Hi"
+    assert "fc_duplex" not in plain
 
 
 def test_encode_jpeg_frame_scales_down_and_handles_none():

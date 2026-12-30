@@ -88,6 +88,7 @@ THINKING_MAX_S = 20.0
 # Antennas / body
 ANTENNA_TAU = 0.2  # ~= legacy alpha 0.15 at 30 Hz
 ANTENNA_UNFREEZE_S = 0.4
+MAX_BODY_YAW_DEG = 60.0  # safe base rotation clamp so USB cable never binds
 BODY_TAU = 0.3
 RESUME_S = 0.8
 
@@ -207,6 +208,7 @@ class MotionOwner:
         self._unfreeze_t0: float | None = None
         self._unfreeze_from = np.zeros(2)
         self._body = 0.0
+        self._body_gaze = 0.0  # persistent base yaw target (radians) for tracking
 
         self._resume: tuple[np.ndarray, np.ndarray, float] | None = None
         self._last_tick: float | None = None
@@ -226,10 +228,24 @@ class MotionOwner:
             self._last_activity = now
             self._end_aversion(now)
 
+    def set_body_yaw(self, yaw_deg: float, *, max_deg: float = MAX_BODY_YAW_DEG) -> float:
+        """Set the smoothed body-base yaw target, clamped for USB cable safety."""
+        clamped = max(-max_deg, min(max_deg, float(yaw_deg)))
+        with self._lock:
+            self._body_gaze = math.radians(clamped)
+            self._last_activity = self.clock()
+        return clamped
+
+    @property
+    def body_yaw_deg(self) -> float:
+        with self._lock:
+            return math.degrees(self._body_gaze)
+
     def center(self) -> None:
         with self._lock:
             self._gaze_target = np.zeros(2)
             self._gaze_until = None
+            self._body_gaze = 0.0
             self.gaze_source = "home"
             self._last_activity = self.clock()
 
@@ -586,7 +602,7 @@ class MotionOwner:
             target_ant = self._apply_freeze(now, target_ant)
             self._ant = self._ant + exp_alpha(dt, ANTENNA_TAU) * (target_ant - self._ant)
 
-            body_target = w * abody if (w > 0.0 and abody is not None) else 0.0
+            body_target = w * abody if (w > 0.0 and abody is not None) else self._body_gaze
             self._body += exp_alpha(dt, BODY_TAU) * (body_target - self._body)
 
             # -- resume blend after an exclusive move --
