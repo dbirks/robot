@@ -98,6 +98,17 @@ file key that fills the same field when the process variable is unset or empty.
 | `REACHY_DASHBOARD_URL` | `deploy/kiosk/kiosk.xinitrc:14` | the page the kiosk opens | default `http://127.0.0.1:3001/conversation`. The session waits up to 30 s for it to answer before navigating, because `chromium --kiosk` has no retry and a lost boot race leaves "This site can't be reached" on a booth screen with no keyboard to fix it |
 | `REACHY_KIOSK_SCALE` | `deploy/kiosk/kiosk.xinitrc:22` → chromium `--force-device-scale-factor` | device pixel ratio of the attendee panel | **default 2**, new 2026-10-13. The booth panel is a Samsung LS27A800U, 27" at 3840x2160, and X negotiates it correctly - so an unscaled CSS-pixel dashboard paints 1:1 at 163 PPI and reads as a postage stamp (measured on the live screen: 8.3M px, 1.59% dark text). 2 makes the canvas a logical 1920x1080 and rasterises text at 2x. Raise to 2.5 if the room keeps people more than a metre back |
 | `REACHY_KIOSK_PROFILE` | `deploy/kiosk/kiosk.xinitrc:15` → chromium `--user-data-dir` | throwaway profile dir | deliberately not `--incognito`: keeps a crash bubble or a "restore pages" dialog from gating the demo while leaving page state alone |
+| `REACHY_REALTIME_BACKEND` | `shell/config.py` `realtime_backend` | `s2s` (default, pinned HF speech-to-speech) \| `minicpm` (native MiniCPM-o 5.5 full-duplex WebSocket, issue #53) | `s2s` | `s2s` |
+| `MINICPM_URL` | `shell/config.py` `minicpm_url` | MiniCPM-o WebSocket endpoint (base URL; client sets `mode=audio\|omni` and `model=`) | `wss://llm-collective.e-gineering.com/v1/realtime` | — |
+| `MINICPM_MODEL` | `shell/config.py` `minicpm_model` | model ID sent in query string | `minicpm-o-5-5` | — |
+| `MINICPM_API_KEY_ENV` | `shell/config.py` `minicpm_api_key_env` | **name** of env var holding Bearer token (secret stays in env; empty = no auth header, e.g. local port-forward) | `LLMC_API_KEY` | — |
+| `MINICPM_FC` | `shell/config.py` `minicpm_fc` (`_bool_env`) | native function calling (`fc_duplex: true`); `0` selects plain full-duplex A/B mode | `1` (true) | — |
+| `MINICPM_CAMERA` | `shell/config.py` `minicpm_camera` (`_bool_env`) | stream camera frames in `omni` mode (falls back to `audio` if camera unavailable; never writes media to disk) | `1` (true) | — |
+| `MINICPM_JPEG_QUALITY` | `shell/config.py` `minicpm_jpeg_quality` | JPEG quality (1-100) for `omni` video frames (scaled to fit 640×480) | `75` | — |
+| `MINICPM_VIDEO_FPS` | `shell/config.py` `minicpm_video_fps` | `CameraStream` poll FPS in `minicpm` mode (matches 1 unit/s server cadence) | `1.0` | — |
+| `MINICPM_FACE_GREET` | `shell/config.py` `minicpm_face_greet` (`_bool_env`) | background local face recognition (`shell/vision/face_greeter.py`) sending `input.standalone_event` greetings; inert until `data/known_faces.json` has >= 1 face | `1` (true) | — |
+| `MINICPM_FACE_GREET_INTERVAL_S` | `shell/config.py` `minicpm_face_greet_interval_s` | seconds between face-greeter checks on `camera_stream.latest()` | `2.0` | — |
+| `MINICPM_FACE_GREET_COOLDOWN_S` | `shell/config.py` `minicpm_face_greet_cooldown_s` | per-person cooldown between proactive greetings | `120.0` | — |
 
 ## 3. Units an operator will be told to touch
 

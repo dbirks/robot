@@ -479,7 +479,7 @@ def make_motion_handlers(robot, motion, *, play_sound: Callable[[str], None] | N
 
 
 def build_handlers(
-    robot, camera, *, data_dir: Path = Path("data"), motion=None, play_sound=None, memories=None
+    robot, camera, *, data_dir: Path = Path("data"), motion=None, play_sound=None, memories=None, faces=None
 ) -> tuple[list[dict], dict]:
     """(TOOLS, handlers) for the router. Never raises: a missing robot SDK or
     legacy package still yields a running shell with fewer tools."""
@@ -493,7 +493,7 @@ def build_handlers(
         handlers = dict(make_handlers(robot, movement=motion))
     except Exception as e:
         log.warning("legacy robot tool construction failed: %r", e)
-    handlers.update(make_vision_handlers(camera, data_dir=data_dir))
+    handlers.update(make_vision_handlers(camera, data_dir=data_dir, faces=faces))
     # play_emotion stays legacy: it feeds emotion keyframes to
     # motion.queue_animation (the MovementManager-compatible adapter).
     handlers.update(make_motion_handlers(robot, motion, play_sound=play_sound))

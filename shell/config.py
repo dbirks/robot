@@ -28,6 +28,27 @@ DEFAULT_INSTRUCTIONS = (
     "and slightly charming."
 )
 
+DEFAULT_MINICPM_INSTRUCTIONS = (
+    "You are Reachy, a friendly, curious small desk robot at home. Speak naturally in "
+    "one or two short spoken sentences. Never use markdown, lists, emoji, or action "
+    "text like *laughs*. You can see through your camera when video is active and "
+    "you have tools to move your head, nod, shake your head, play peekaboo, express "
+    "emotions, dance, check the time, search the web, adjust your volume, sleep, "
+    "remember or recall facts, and learn or identify family members' faces. Use tools "
+    "naturally when asked or when helpful, and never claim you did an action without "
+    "calling its tool. When a camera recognition update tells you who walked up, "
+    "greet them warmly by name. For any question about the time or date, call get_time "
+    "and say what it returns."
+)
+
+# Excluded by default in minicpm mode because they rely on a local VLM server
+# or persist room snapshots to disk.
+MINICPM_DEFAULT_EXCLUDES: tuple[str, ...] = (
+    "describe_scene",
+    "take_snapshot",
+    "reset_conversation",
+)
+
 # Appended to every persona. This is the whole story the model is told about time,
 # and it is a denial: he has no clock. Nothing in what he receives carries a time -
 # no per-message stamp since 2026-10-13, no date in the persona - so every question
@@ -222,8 +243,26 @@ class ShellConfig:
     # journal event. Only shell/env.py writes it, from REACHY_ENV.
     env: str = field(default_factory=_env_name)
 
-    # Realtime service (pinned huggingface/speech-to-speech, ADR 0001)
+    # Realtime service (pinned huggingface/speech-to-speech, ADR 0001) or native
+    # MiniCPM-o 5.5 full-duplex WebSocket (issue #53).
+    realtime_backend: str = field(default_factory=lambda: _env("REACHY_REALTIME_BACKEND", "s2s").lower())
     s2s_url: str = field(default_factory=lambda: _env("S2S_URL", "ws://127.0.0.1:8765/v1/realtime"))
+    minicpm_url: str = field(
+        default_factory=lambda: _env("MINICPM_URL", "wss://llm-collective.e-gineering.com/v1/realtime")
+    )
+    minicpm_model: str = field(default_factory=lambda: _env("MINICPM_MODEL", "minicpm-o-5-5"))
+    minicpm_api_key_env: str = field(default_factory=lambda: _env("MINICPM_API_KEY_ENV", "LLMC_API_KEY"))
+    minicpm_fc: bool = field(default_factory=lambda: _bool_env("MINICPM_FC", "1"))
+    minicpm_camera: bool = field(default_factory=lambda: _bool_env("MINICPM_CAMERA", "1"))
+    minicpm_jpeg_quality: int = field(default_factory=lambda: int(_env("MINICPM_JPEG_QUALITY", "75")))
+    minicpm_video_fps: float = field(default_factory=lambda: float(_env("MINICPM_VIDEO_FPS", "1.0")))
+    minicpm_face_greet: bool = field(default_factory=lambda: _bool_env("MINICPM_FACE_GREET", "1"))
+    minicpm_face_greet_interval_s: float = field(
+        default_factory=lambda: float(_env("MINICPM_FACE_GREET_INTERVAL_S", "2.0"))
+    )
+    minicpm_face_greet_cooldown_s: float = field(
+        default_factory=lambda: float(_env("MINICPM_FACE_GREET_COOLDOWN_S", "120.0"))
+    )
     instructions: str = field(
         default_factory=lambda: persona_instructions(_env("REACHY_INSTRUCTIONS", DEFAULT_INSTRUCTIONS))
     )

@@ -6,31 +6,17 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "reachy-mini>=1.8.0",
-    # Declared explicitly (they would otherwise arrive transitively via kokoro
-    # / sentence-transformers / silero-vad) so the cu126 pin in
-    # [tool.uv.sources] applies to both. They must be a MATCHED PAIR -- a
-    # mismatch makes torchaudio fail to load _torchaudio.abi3.so, which takes
-    # Silero VAD down with it. cu126 currently tops out at 2.11.0 for
-    # torchaudio, so both are held there.
-    "torch==2.11.0",
-    "torchaudio==2.11.0",
-    "piper-tts>=1.4.0",
     "openai>=1.0.0",
-    "silero-vad>=5.1",
     "sounddevice>=0.5.0",
     "numpy>=1.26.0",
     "python-dotenv>=1.0.0",
     "opencv-contrib-python>=4.10.0",
     "insightface>=0.7.3",
     "onnxruntime>=1.24.4",
-    "kokoro>=0.9.4",
     "soundfile>=0.13.1",
-    "duckduckgo-search>=8.1.1",
     "requests>=2.33.1",
-    "sentence-transformers>=5.4.1",
     "huggingface-hub>=1.3.0",
     "ddgs>=9.14.1",
-    "onnx-asr[cpu,hub]>=0.11.0",
     "websockets>=12.0",
     "pyyaml>=6.0",
     "fastapi>=0.119",
@@ -39,6 +25,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Heavy local-ML stack used only by the legacy app/ cascade (ADR 0004: keep
+# torch + torchaudio as a matched cu126 pair for the GTX 1070 robot box).
+legacy-voice = [
+    "torch==2.11.0",
+    "torchaudio==2.11.0",
+    "piper-tts>=1.4.0",
+    "silero-vad>=5.1",
+    "kokoro>=0.9.4",
+    "sentence-transformers>=5.4.1",
+    "onnx-asr[cpu,hub]>=0.11.0",
+]
 sim = ["reachy-mini[mujoco]"]
 dances = ["reachy-mini-dances-library>=0.2.0"]
 # sherpa-onnx declares its -core dep dynamically, so uv lock misses it and

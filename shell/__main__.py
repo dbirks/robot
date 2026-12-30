@@ -33,7 +33,7 @@ from .audio import MicOwner, SpeakerOwner
 from .audio.xmos_tuning import XmosTuner
 from .audio.xmos_watchdog import XmosWatchdog, reboot_xmos
 from .camera import CameraGrabber, CameraStream
-from .config import REACHY_ENV_VAR, ShellConfig
+from .config import DEFAULT_MINICPM_INSTRUCTIONS, MINICPM_DEFAULT_EXCLUDES, REACHY_ENV_VAR, ShellConfig
 from .conversation import ConversationMemory, Turn, llm_extract_facts, llm_summarize
 from .env import EnvError, config_to_dict, load_config, persona_report
 from .intents import is_bare_wake, volume_request, wants_silence, wants_sleep
@@ -41,13 +41,14 @@ from .journal import Journal
 from .memories import MemoryStore, migrate_legacy_memories
 from .motion import DoaTracker, MotionOwner, SpeechSway, make_doa_source
 from .reactions import WakeReaction
-from .realtime import RealtimeClient
+from .realtime import MiniCpmRealtimeClient, RealtimeClient
 from .realtime.client import ORIGIN_GREETER
 from .robot import RobotLink
-from .robot_tools import build_handlers, load_sdk_sound
+from .robot_tools import _Faces, build_handlers, load_sdk_sound
 from .sleep import SleepState, feeds_keyword_spotter, feeds_service, should_auto_sleep
 from .tools import ToolRouter, apply_tool_policy
 from .vision import FaceTracker, Greeter, greet_hook
+from .vision.face_greeter import FaceGreeter
 
 log = logging.getLogger("shell")
 
@@ -122,10 +123,11 @@ async def amain(cfg: ShellConfig) -> None:
     # One continuous frame owner when the greeter is on (ADR 0002): the poller and
     # the vision tools both read it, so exactly one thing ever opens the device.
     # It degrades to `available = False` with no camera and nobody else notices.
+    use_minicpm = cfg.realtime_backend == "minicpm"
     camera_stream = CameraStream(
         camera,
-        idle_fps=cfg.greeter_idle_fps,
-        engaged_fps=cfg.greeter_engaged_fps,
+        idle_fps=cfg.minicpm_video_fps if use_minicpm else cfg.greeter_idle_fps,
+        engaged_fps=cfg.minicpm_video_fps if use_minicpm else cfg.greeter_engaged_fps,
         journal=journal,
         asleep=lambda: sleep.sleeping,  # napping: the poll is silent, not merely cheap
     )
@@ -162,12 +164,28 @@ async def amain(cfg: ShellConfig) -> None:
         # Asleep: no state-changing tool runs. The lease cannot be acquired
         # while he sleeps, but one that was already live keeps its confidence
         # for its remaining seconds, so sleep has to zero it out (issue #36).
-        return 0.0 if sleep.sleeping else manager.tool_confidence(name)
+        if sleep.sleeping:
+            return 0.0
+        # In direct full-duplex MiniCPM-o mode there is no wake-word lease;
+        # the model itself decides when to act while awake.
+        if use_minicpm:
+            return 1.0
+        return manager.tool_confidence(name)
 
+    faces = _Faces()
     tools, handlers = build_handlers(
-        robot, camera_stream, data_dir=cfg.data_dir, motion=motion, play_sound=play_sound, memories=memories
+        robot,
+        camera_stream,
+        data_dir=cfg.data_dir,
+        motion=motion,
+        play_sound=play_sound,
+        memories=memories,
+        faces=faces,
     )
-    tools, handlers = apply_tool_policy(tools, handlers, include=cfg.tools_include, exclude=cfg.tools_exclude)
+    exclude = cfg.tools_exclude
+    if use_minicpm and not cfg.tools_include and not cfg.tools_exclude:
+        exclude = list(MINICPM_DEFAULT_EXCLUDES)
+    tools, handlers = apply_tool_policy(tools, handlers, include=cfg.tools_include, exclude=exclude)
     router = ToolRouter(
         tools,
         handlers,
@@ -355,26 +373,76 @@ async def amain(cfg: ShellConfig) -> None:
             # only answered a greeter directive (ADR 0003, exchange_for_reply).
             exchange_for_reply(lease, client.response_origin)
 
-    client = RealtimeClient(
-        cfg.s2s_url,
-        instructions=lambda: cfg.instructions + memories.prompt_block(),
-        tools=tools,
-        tool_router=router,
-        speaker=speaker,
-        journal=journal,
-        on_speech_started=on_speech_started,
-        on_transcript=on_transcript,
-        on_response_done=on_response_done,
-        on_assistant_text=lambda text: memory.add("assistant", text),
-        on_speech_stopped=on_speech_stopped,
-        on_first_audio=lambda: motion.set_thinking(False),
-    )
+    if use_minicpm:
+        # Respect an explicit REACHY_INSTRUCTIONS override; otherwise use a clean
+        # home Reachy persona tailored to full-duplex audio+video+tools (no Obama,
+        # no 4B workarounds).
+        base_prompt = (
+            cfg.instructions if os.environ.get("REACHY_INSTRUCTIONS", "").strip() else DEFAULT_MINICPM_INSTRUCTIONS
+        )
+        client = MiniCpmRealtimeClient(
+            cfg.minicpm_url,
+            model=cfg.minicpm_model,
+            api_key_env=cfg.minicpm_api_key_env,
+            fc_duplex=cfg.minicpm_fc,
+            instructions=lambda: base_prompt + memories.prompt_block(),
+            tools=tools,
+            tool_router=router,
+            speaker=speaker,
+            journal=journal,
+            camera=camera_stream if cfg.minicpm_camera else None,
+            use_camera=cfg.minicpm_camera,
+            jpeg_quality=cfg.minicpm_jpeg_quality,
+            on_response_done=on_response_done,
+            on_assistant_text=lambda text: memory.add("assistant", text),
+            on_first_audio=lambda: motion.set_thinking(False),
+        )
+        if cfg.minicpm_camera:
+            camera_stream.start()
+            if not camera_stream.available:
+                log.info("minicpm: camera unavailable; will fall back to audio-only mode")
+    else:
+        client = RealtimeClient(
+            cfg.s2s_url,
+            instructions=lambda: cfg.instructions + memories.prompt_block(),
+            tools=tools,
+            tool_router=router,
+            speaker=speaker,
+            journal=journal,
+            on_speech_started=on_speech_started,
+            on_transcript=on_transcript,
+            on_response_done=on_response_done,
+            on_assistant_text=lambda text: memory.add("assistant", text),
+            on_speech_stopped=on_speech_stopped,
+            on_first_audio=lambda: motion.set_thinking(False),
+        )
+
+    face_greeter = None
+    if use_minicpm and cfg.minicpm_camera and cfg.minicpm_face_greet:
+
+        def _on_face_recognized(name: str) -> None:
+            client.insert_user_transcript(
+                f"Camera recognition update: {name} just walked up in front of you. "
+                f"Greet {name} warmly by name if appropriate."
+            )
+
+        face_greeter = FaceGreeter(
+            camera_stream,
+            faces,
+            on_recognized=_on_face_recognized,
+            journal=journal,
+            known_faces_path=cfg.data_dir / "known_faces.json",
+            interval_s=cfg.minicpm_face_greet_interval_s,
+            cooldown_s=cfg.minicpm_face_greet_cooldown_s,
+            should_run=lambda: client.connected and not sleep.sleeping,
+        )
+        face_greeter.start()
 
     # B3: the proactive greeter. Only built when the environment turns it on, and
     # only streams if the camera is there to stream; InsightFace is loaded lazily by
     # the tracker on the first frame, so an absent camera never costs a model load.
     greeter = None
-    if cfg.greeter_enabled:
+    if cfg.greeter_enabled and not use_minicpm:
         greeter = Greeter(
             source=camera_stream,
             tracker=FaceTracker(),
@@ -431,6 +499,20 @@ async def amain(cfg: ShellConfig) -> None:
     was_speaking = [False]
 
     def on_pcm(pcm: bytes) -> None:
+        if use_minicpm:
+            # Straight full-duplex: no conversational VAD, no wake-word gating,
+            # no forced-end silence hack. MiniCPM-o 5.5 handles turn-taking and
+            # interruption directly alongside Reachy's XMOS hardware AEC.
+            asleep = sleep.sleeping
+            if asleep:
+                client.feed(silence.setdefault(len(pcm), bytes(len(pcm))))
+                if kws is not None:
+                    for hit in kws.process(pcm):
+                        wake_up(f"kws:{hit.keyword}")
+                        journal.write("kws.detected", keyword=hit.keyword, score=hit.score)
+                return
+            client.feed(pcm)
+            return
         # While Reachy is talking he is always engaged: the user must be able
         # to interrupt (barge-in), and replies routinely outlast a lease timed
         # from the user's last words (2026-10-04: 13 expiries 0.5-18 s into a
@@ -492,7 +574,14 @@ async def amain(cfg: ShellConfig) -> None:
             cfg.greeter_min_spacing_s,
             cfg.greeter_max_per_hour,
         )
-    log.info("shell up: env=%s profile=%s tools=%d lease=%s", cfg.env, profile.name, len(tools), lease.holder)
+    log.info(
+        "shell up: backend=%s env=%s profile=%s tools=%d lease=%s",
+        cfg.realtime_backend,
+        cfg.env,
+        profile.name,
+        len(tools),
+        lease.holder,
+    )
 
     rt = asyncio.create_task(client.run(), name="realtime")
 
@@ -510,7 +599,7 @@ async def amain(cfg: ShellConfig) -> None:
             waiting = time.monotonic() - awaiting_reply[0] < REPLY_WAIT_S
             if not speaker.playing and not waiting:
                 lease.expire_if_due()
-            if xmos_tuner.focused is not None and not lease.active() and not speaker.playing:
+            if not use_minicpm and xmos_tuner.focused is not None and not lease.active() and not speaker.playing:
                 await asyncio.to_thread(xmos_tuner.release)
             idle_s = time.monotonic() - max(boot_t, lease.last_interaction, stopped_at[0] or 0.0, turn_t0[0] or 0.0)
             if should_auto_sleep(
@@ -524,10 +613,11 @@ async def amain(cfg: ShellConfig) -> None:
     async def watchdog_sample():
         while True:
             await asyncio.sleep(10.0)
-            engaged = lease.active() or speaker.playing
-            note = memory.tick(engaged=engaged)
-            if note is not None:
-                client.reset_session(note)  # quiet room: fresh session now, not at the wake word
+            if not use_minicpm:
+                engaged = lease.active() or speaker.playing
+                note = memory.tick(engaged=engaged)
+                if note is not None:
+                    client.reset_session(note)  # quiet room: fresh session now, not at the wake word
             await asyncio.to_thread(xmos_tuner.ensure)
             health = await asyncio.to_thread(mic.health)  # runs wpctl
             journal.write("audio.health", **health)
@@ -544,6 +634,8 @@ async def amain(cfg: ShellConfig) -> None:
         await asyncio.to_thread(doa.stop)
         if greeter is not None:
             await asyncio.to_thread(greeter.stop)
+        if face_greeter is not None:
+            await asyncio.to_thread(face_greeter.stop)
         await asyncio.to_thread(camera_stream.stop)
         await asyncio.to_thread(motion.stop)
         await asyncio.to_thread(robot.disconnect)
