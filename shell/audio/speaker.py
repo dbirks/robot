@@ -122,9 +122,16 @@ class SpeakerOwner:
     def open(self) -> None:
         import sounddevice as sd
 
+        channels = 1
+        try:
+            info = sd.query_devices(self.device, "output")
+            if int(info.get("max_output_channels", 1)) >= 2:
+                channels = 2
+        except Exception:
+            channels = 1
         self._stream = sd.OutputStream(
             samplerate=self.rate,
-            channels=1,
+            channels=channels,
             dtype="int16",
             blocksize=self.block,
             device=self.device,
@@ -188,6 +195,8 @@ class SpeakerOwner:
             if g != 1.0:
                 scaled = outdata[:written, 0].astype(np.float32) * g
                 outdata[:written, 0] = np.clip(np.round(scaled), -32768.0, 32767.0).astype(np.int16)
+            if outdata.shape[1] > 1:
+                outdata[:written, 1] = outdata[:written, 0]
             self.level = float(np.sqrt(np.mean((outdata[:written, 0].astype(np.float32) / 32768.0) ** 2)))
             if self.tap is not None:
                 try:

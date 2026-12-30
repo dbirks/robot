@@ -587,7 +587,7 @@ def make_speaker_volume_handler(speaker):
 
     # Allow extra software headroom for quiet TTS voices (e.g. direct ALSA 1.0 = 0 dB
     # vs PipeWire cubic 1.40^3 = 2.74x amplitude).
-    ALSA_MAX_GAIN = 3.5
+    ALSA_MAX_GAIN = 5.0
 
     @_guard
     def set_volume(level: str = "louder", **_kw: Any) -> dict:
@@ -619,7 +619,7 @@ def make_speaker_volume_handler(speaker):
             "previous_percent": round(current * 100),
             "at_max": target >= ALSA_MAX_GAIN,
             "at_min": target <= V.MIN_GAIN,
-            "clipping_risk": target > 2.5,
+            "clipping_risk": target > 3.5,
         }
 
     return {"set_volume": set_volume}

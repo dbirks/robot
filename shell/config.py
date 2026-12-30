@@ -349,7 +349,7 @@ class ShellConfig:
     preroll_seconds: float = 1.0
     mic_device: str | None = field(default_factory=lambda: _env("REACHY_MIC", "") or None)
     speaker_device: str | None = field(default_factory=lambda: _env("REACHY_SPEAKER", "") or None)
-    speaker_gain: float = field(default_factory=lambda: float(_env("REACHY_SPEAKER_GAIN", "2.0")))
+    speaker_gain: float = field(default_factory=lambda: float(_env("REACHY_SPEAKER_GAIN", "3.0")))
 
     # Motion (shell/motion): one control loop; 50 Hz matches the daemon's
     # own control loop. Lower it if CPU is tight (ADR 0006).

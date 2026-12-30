@@ -656,7 +656,16 @@ class MiniCpmRealtimeClient:
         ok = self.speaker.enqueue(self._active_gen, "tts", pcm16)
         if ok and not self._first_audio_sent:
             self._first_audio_sent = True
-            self.journal.write(J.RESPONSE_FIRST_AUDIO, backend="minicpm-o-5.5", generation=self._active_gen)
+            peak = float(np.max(np.abs(pcm16))) / 32768.0
+            rms = float(np.sqrt(np.mean((pcm16.astype(np.float32) / 32768.0) ** 2)))
+            log.info("minicpm audio first chunk: peak=%.3f rms=%.3f", peak, rms)
+            self.journal.write(
+                J.RESPONSE_FIRST_AUDIO,
+                backend="minicpm-o-5.5",
+                generation=self._active_gen,
+                peak=round(peak, 4),
+                rms=round(rms, 4),
+            )
             if self.on_first_audio:
                 self.on_first_audio()
         return ok
