@@ -585,9 +585,9 @@ def make_speaker_volume_handler(speaker):
     ``wpctl @DEFAULT_SINK@`` changes the laptop speakers instead of Reachy)."""
     from . import volume as V
 
-    # Allow extra software headroom for quiet TTS voices (e.g. direct ALSA 1.0 = 0 dB
-    # vs PipeWire cubic 1.40^3 = 2.74x amplitude).
-    ALSA_MAX_GAIN = 5.0
+    # hayley-long peaks around 0.12-0.16 (-16 to -18 dBFS), ~5-6x quieter than
+    # the old Qwen3-TTS stream (-1.94 dBFS), so 5.0x lands cleanly near 0.6-0.8.
+    ALSA_MAX_GAIN = 6.0
 
     @_guard
     def set_volume(level: str = "louder", **_kw: Any) -> dict:
@@ -605,11 +605,11 @@ def make_speaker_volume_handler(speaker):
         if key in V.STEPS:
             target = V.clamp_gain(current * V.STEPS[key], ceiling=ALSA_MAX_GAIN)
         elif key in V.NAMED:
-            target = V.clamp_gain(V.NAMED[key] * 2.0, ceiling=ALSA_MAX_GAIN)
+            target = V.clamp_gain(V.NAMED[key] * 4.0, ceiling=ALSA_MAX_GAIN)
         else:
             parsed = V.parse_level(key)
             if parsed is None:
-                return {"ok": False, "error": f"Unknown volume level: {level}. Try: louder, quieter, or '150%'"}
+                return {"ok": False, "error": f"Unknown volume level: {level}. Try: louder, quieter, or '350%'"}
             target = V.clamp_gain(parsed, ceiling=ALSA_MAX_GAIN)
         speaker.gain = target
         log.info("speaker gain %.2f -> %.2f (level=%s)", current, target, level)
@@ -619,10 +619,104 @@ def make_speaker_volume_handler(speaker):
             "previous_percent": round(current * 100),
             "at_max": target >= ALSA_MAX_GAIN,
             "at_min": target <= V.MIN_GAIN,
-            "clipping_risk": target > 3.5,
+            "clipping_risk": target > 5.5,
         }
 
     return {"set_volume": set_volume}
+
+
+WEATHER_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": (
+            "Get current live weather and today's/tomorrow's forecast (temperature, conditions, "
+            "high/low, chance of rain/snow). Use this instead of web_search for weather questions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "location": {
+                    "type": "string",
+                    "description": "City/state to check (optional; omit to use the robot's current location).",
+                }
+            },
+            "required": [],
+        },
+    },
+}
+
+
+def make_web_handlers(*, default_location: str = "", ddgs_cls=None, http_get=None) -> dict[str, Callable[..., dict]]:
+    """Resilient web_search (with backend fallback) + live get_weather (wttr.in)."""
+    from urllib.parse import quote
+
+    @_guard
+    def web_search(query: str = "", **_kw: Any) -> dict:
+        q = str(query or "").strip()
+        if not q:
+            return {"ok": False, "error": "No query provided"}
+        cls = ddgs_cls
+        if cls is None:
+            from ddgs import DDGS as cls
+        last_err: Exception | None = None
+        for backend in ("brave", "bing", "auto"):
+            try:
+                results = list(cls().text(q, region="us-en", max_results=4, backend=backend))
+                if results:
+                    snippets = [{"title": str(r.get("title", "")), "body": str(r.get("body", ""))} for r in results]
+                    return {"ok": True, "backend": backend, "results": snippets}
+            except Exception as e:
+                last_err = e
+                log.warning("web_search backend=%s failed for %r: %r", backend, q, e)
+        return {"ok": False, "error": str(last_err or "No results found.")}
+
+    @_guard
+    def get_weather(location: str = "", **_kw: Any) -> dict:
+        import httpx
+
+        loc = str(location or "").strip() or default_location or os.getenv("REACHY_LOCATION", "").strip()
+        url = f"https://wttr.in/{quote(loc)}?format=j1" if loc else "https://wttr.in/?format=j1"
+        getter = http_get or httpx.get
+        resp = getter(url, timeout=6.0, follow_redirects=True)
+        resp.raise_for_status()
+        data = resp.json()
+        cur = (data.get("current_condition") or [{}])[0]
+        area = (data.get("nearest_area") or [{}])[0]
+        city = ((area.get("areaName") or [{}])[0]).get("value", loc or "here")
+        region = ((area.get("region") or [{}])[0]).get("value", "")
+        days = data.get("weather") or []
+
+        def _day_summary(d: dict) -> dict:
+            hourly = d.get("hourly") or []
+            rain_max = max((int(h.get("chanceofrain", 0) or 0) for h in hourly), default=0)
+            snow_max = max((int(h.get("chanceofsnow", 0) or 0) for h in hourly), default=0)
+            desc = ""
+            if hourly:
+                mid = hourly[min(4, len(hourly) - 1)]
+                desc = ((mid.get("weatherDesc") or [{}])[0]).get("value", "")
+            return {
+                "date": d.get("date", ""),
+                "high_f": d.get("maxtempF"),
+                "low_f": d.get("mintempF"),
+                "condition": desc,
+                "chance_of_rain_pct": rain_max,
+                "chance_of_snow_pct": snow_max,
+            }
+
+        return {
+            "ok": True,
+            "location": f"{city}, {region}".strip(", "),
+            "temp_f": cur.get("temp_F"),
+            "feels_like_f": cur.get("FeelsLikeF"),
+            "condition": ((cur.get("weatherDesc") or [{}])[0]).get("value", ""),
+            "humidity_pct": cur.get("humidity"),
+            "wind_mph": cur.get("windspeedMiles"),
+            "today": _day_summary(days[0]) if len(days) > 0 else None,
+            "tomorrow": _day_summary(days[1]) if len(days) > 1 else None,
+        }
+
+    return {"web_search": web_search, "get_weather": get_weather}
 
 
 def build_handlers(
@@ -653,6 +747,7 @@ def build_handlers(
     # play_emotion stays legacy: it feeds emotion keyframes to
     # motion.queue_animation (the MovementManager-compatible adapter).
     handlers.update(make_motion_handlers(robot, motion, play_sound=play_sound, follower=follower))
+    handlers.update(make_web_handlers())
     if speaker is not None:
         handlers.update(make_speaker_volume_handler(speaker))
     tools = list(TOOLS)
@@ -682,4 +777,5 @@ def build_handlers(
     if follower is not None:
         follow_names = {t["function"]["name"] for t in FOLLOW_TOOL_SCHEMAS}
         tools = [t for t in tools if t.get("function", {}).get("name") not in follow_names] + FOLLOW_TOOL_SCHEMAS
+    tools = [t for t in tools if t.get("function", {}).get("name") != "get_weather"] + [WEATHER_TOOL_SCHEMA]
     return tools, handlers
