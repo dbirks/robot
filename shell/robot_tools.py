@@ -647,15 +647,47 @@ WEATHER_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-def make_web_handlers(*, default_location: str = "", ddgs_cls=None, http_get=None) -> dict[str, Callable[..., dict]]:
-    """Resilient web_search (with backend fallback) + live get_weather (wttr.in)."""
+def make_web_handlers(
+    *,
+    default_location: str = "",
+    searxng_url: str = "",
+    ddgs_cls=None,
+    http_get=None,
+) -> dict[str, Callable[..., dict]]:
+    """Resilient web_search (self-hosted SearXNG when SEARXNG_URL is set, with
+    ddgs backend fallback) + live get_weather (wttr.in)."""
     from urllib.parse import quote
 
     @_guard
     def web_search(query: str = "", **_kw: Any) -> dict:
+        import httpx
+
         q = str(query or "").strip()
         if not q:
             return {"ok": False, "error": "No query provided"}
+        sx = (searxng_url or os.getenv("SEARXNG_URL", "")).strip().rstrip("/")
+        if sx:
+            try:
+                getter = http_get or httpx.get
+                resp = getter(f"{sx}/search", params={"q": q, "format": "json"}, timeout=6.0, follow_redirects=True)
+                resp.raise_for_status()
+                data = resp.json()
+                results = data.get("results") or []
+                if results:
+                    snippets = [
+                        {
+                            "title": str(r.get("title", "")),
+                            "body": str(r.get("content", "") or r.get("body", "")),
+                        }
+                        for r in results[:4]
+                    ]
+                    out: dict[str, Any] = {"ok": True, "backend": "searxng", "results": snippets}
+                    answers = data.get("answers") or []
+                    if answers:
+                        out["answers"] = [str(a) for a in answers[:2]]
+                    return out
+            except Exception as e:
+                log.warning("web_search searxng failed for %r: %r", q, e)
         cls = ddgs_cls
         if cls is None:
             from ddgs import DDGS as cls
