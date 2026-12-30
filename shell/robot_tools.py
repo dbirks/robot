@@ -647,16 +647,47 @@ WEATHER_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
+BROWSE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "browse_page",
+        "description": (
+            "Open a webpage in a headless browser (via playwright-cli) and read its content when "
+            "web_search snippets are not enough. Pass an http/https URL (e.g. from web_search) "
+            "and optionally `find` text to focus on matching parts of the page."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "The http:// or https:// URL to open.",
+                },
+                "find": {
+                    "type": "string",
+                    "description": "Optional text to search for on the page (e.g. a tracking number or heading).",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+}
+
+
 def make_web_handlers(
     *,
     default_location: str = "",
     searxng_url: str = "",
     ddgs_cls=None,
     http_get=None,
+    run_cmd=None,
 ) -> dict[str, Callable[..., dict]]:
     """Resilient web_search (self-hosted SearXNG when SEARXNG_URL is set, with
-    ddgs backend fallback) + live get_weather (wttr.in)."""
-    from urllib.parse import quote
+    ddgs backend fallback), live get_weather (wttr.in), and browse_page
+    (pnpx @playwright/cli)."""
+    import subprocess
+    import tempfile
+    from urllib.parse import quote, urlsplit
 
     @_guard
     def web_search(query: str = "", **_kw: Any) -> dict:
@@ -677,6 +708,7 @@ def make_web_handlers(
                     snippets = [
                         {
                             "title": str(r.get("title", "")),
+                            "url": str(r.get("url", "")),
                             "body": str(r.get("content", "") or r.get("body", "")),
                         }
                         for r in results[:4]
@@ -696,12 +728,47 @@ def make_web_handlers(
             try:
                 results = list(cls().text(q, region="us-en", max_results=4, backend=backend))
                 if results:
-                    snippets = [{"title": str(r.get("title", "")), "body": str(r.get("body", ""))} for r in results]
+                    snippets = [
+                        {
+                            "title": str(r.get("title", "")),
+                            "url": str(r.get("href", "") or r.get("url", "")),
+                            "body": str(r.get("body", "")),
+                        }
+                        for r in results
+                    ]
                     return {"ok": True, "backend": backend, "results": snippets}
             except Exception as e:
                 last_err = e
                 log.warning("web_search backend=%s failed for %r: %r", backend, q, e)
         return {"ok": False, "error": str(last_err or "No results found.")}
+
+    @_guard
+    def browse_page(url: str = "", find: str = "", **_kw: Any) -> dict:
+        target = str(url or "").strip()
+        parsed = urlsplit(target)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return {"ok": False, "error": "URL must start with http:// or https://"}
+        runner = run_cmd or subprocess.run
+        session = f"reachy-{int(time.time() * 1000) % 1000000}"
+        cwd = tempfile.gettempdir()
+        base = ["pnpx", "@playwright/cli", f"-s={session}"]
+        try:
+            op = runner([*base, "open", target], capture_output=True, text=True, timeout=12, cwd=cwd)
+            if op.returncode != 0:
+                err = (op.stderr or op.stdout or "open failed").strip()[:400]
+                return {"ok": False, "error": err}
+            needle = str(find or "").strip()
+            snap_cmd = [*base, "find", needle] if needle else [*base, "snapshot"]
+            sn = runner(snap_cmd, capture_output=True, text=True, timeout=10, cwd=cwd)
+            content = (sn.stdout or op.stdout or "").strip()
+            if len(content) > 2000:
+                content = content[:2000] + "\n...(truncated)"
+            return {"ok": True, "url": target, "content": content}
+        finally:
+            try:
+                runner([*base, "close"], capture_output=True, text=True, timeout=5, cwd=cwd)
+            except Exception:
+                pass
 
     @_guard
     def get_weather(location: str = "", **_kw: Any) -> dict:
@@ -748,7 +815,7 @@ def make_web_handlers(
             "tomorrow": _day_summary(days[1]) if len(days) > 1 else None,
         }
 
-    return {"web_search": web_search, "get_weather": get_weather}
+    return {"web_search": web_search, "get_weather": get_weather, "browse_page": browse_page}
 
 
 def build_handlers(
@@ -810,4 +877,5 @@ def build_handlers(
         follow_names = {t["function"]["name"] for t in FOLLOW_TOOL_SCHEMAS}
         tools = [t for t in tools if t.get("function", {}).get("name") not in follow_names] + FOLLOW_TOOL_SCHEMAS
     tools = [t for t in tools if t.get("function", {}).get("name") != "get_weather"] + [WEATHER_TOOL_SCHEMA]
+    tools = [t for t in tools if t.get("function", {}).get("name") != "browse_page"] + [BROWSE_TOOL_SCHEMA]
     return tools, handlers

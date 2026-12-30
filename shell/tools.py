@@ -50,8 +50,16 @@ CAMERA_TIMEOUT_S = 35.0
 CAMERA_TOOLS = {"take_snapshot", "describe_scene", "identify_face", "learn_face"}
 
 
+BROWSER_TIMEOUT_S = 25.0
+BROWSER_TOOLS = {"browse_page"}
+
+
 def tool_timeout(name: str) -> float:
-    return CAMERA_TIMEOUT_S if name in CAMERA_TOOLS else TOOL_TIMEOUT_S
+    if name in CAMERA_TOOLS:
+        return CAMERA_TIMEOUT_S
+    if name in BROWSER_TOOLS:
+        return BROWSER_TIMEOUT_S
+    return TOOL_TIMEOUT_S
 
 
 STATE_CHANGING = {
