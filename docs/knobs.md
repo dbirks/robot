@@ -101,6 +101,7 @@ file key that fills the same field when the process variable is unset or empty.
 | `REACHY_REALTIME_BACKEND` | `shell/config.py` `realtime_backend` | `s2s` (default, pinned HF speech-to-speech) \| `minicpm` (native MiniCPM-o 5.5 full-duplex WebSocket, issue #53) | `s2s` | `s2s` |
 | `MINICPM_URL` | `shell/config.py` `minicpm_url` | MiniCPM-o WebSocket endpoint (base URL; client sets `mode=audio\|omni` and `model=`) | `wss://llm-collective.e-gineering.com/v1/realtime` | — |
 | `MINICPM_MODEL` | `shell/config.py` `minicpm_model` | model ID sent in query string | `minicpm-o-5-5` | — |
+| `MINICPM_VOICE` | `shell/config.py` `minicpm_voice` → `MiniCpmRealtimeClient(voice=)` → `session.init` payload `voice` | per-session speaking voice for the MiniCPM bridge (`default` \| `hayley` \| `little-my-90s`); the `set_voice` tool changes it live (takes effect on next session reconnect) | `hayley` (set in `.env`) | — |
 | `MINICPM_API_KEY_ENV` | `shell/config.py` `minicpm_api_key_env` | **name** of env var holding Bearer token (secret stays in env; empty = no auth header, e.g. local port-forward) | `LLMC_API_KEY` | — |
 | `MINICPM_FC` | `shell/config.py` `minicpm_fc` (`_bool_env`) | native function calling (`fc_duplex: true`); `0` selects plain full-duplex A/B mode | `1` (true) | — |
 | `MINICPM_CAMERA` | `shell/config.py` `minicpm_camera` (`_bool_env`) | stream camera frames in `omni` mode (falls back to `audio` if camera unavailable; never writes media to disk) | `1` (true) | — |

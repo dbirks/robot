@@ -107,3 +107,24 @@ def test_resets_streak_when_paused(tmp_path: Path, journal):
     # Streak was cleared while paused, so needs 2 hits again
     assert fg.tick() == []
     assert fg.tick() == ["Maya"]
+
+
+def test_greets_two_people_in_one_frame(tmp_path: Path, journal):
+    kf = tmp_path / "known_faces.json"
+    kf.write_text(json.dumps({"Timmy": [1.0], "Forrest": [2.0]}))
+    tracker = FakeTracker(
+        {"Timmy": [1.0], "Forrest": [2.0]},
+        [{"embedding": "Timmy"}, {"embedding": "Forrest"}],
+    )
+    greeted: list[str] = []
+    fg = FaceGreeter(
+        FakeCamera(frame="img"),
+        FakeFaces(tracker),
+        on_recognized=greeted.append,
+        journal=journal,
+        known_faces_path=kf,
+        confirm_hits=2,
+    )
+    assert fg.tick() == []
+    assert sorted(fg.tick()) == ["Forrest", "Timmy"]
+    assert sorted(greeted) == ["Forrest", "Timmy"]

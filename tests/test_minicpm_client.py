@@ -342,3 +342,32 @@ def test_drop_next_response_cancels_and_drops_audio(journal, speaker):
 
     asyncio.run(run())
     assert speaker.pending() == 0
+
+
+def test_session_init_payload_carries_voice_fc_and_plain():
+    fc = build_session_init_payload(instructions="Hi", input_mode="audio", tools=[], fc_duplex=True, voice="hayley")
+    assert fc["voice"] == "hayley"
+    plain = build_session_init_payload(
+        instructions="Hi", input_mode="audio", tools=[], fc_duplex=False, voice="little-my-90s"
+    )
+    assert plain["voice"] == "little-my-90s"
+    omitted = build_session_init_payload(instructions="Hi", input_mode="audio", tools=[], fc_duplex=True)
+    assert "voice" not in omitted
+
+
+def test_set_voice_validates_and_updates(journal, speaker):
+    c = MiniCpmRealtimeClient(
+        "ws://fake/v1/realtime",
+        instructions="test",
+        tools=[],
+        tool_router=FakeRouter(),
+        speaker=speaker,
+        journal=journal,
+        voice="hayley",
+    )
+    assert c.voice == "hayley"
+    assert c.set_voice("little-my-90s") is True
+    assert c.voice == "little-my-90s"  # no loop yet: applied directly
+    assert c.set_voice("not-a-voice") is False
+    assert c.voice == "little-my-90s"
+    assert c.set_voice("") is False

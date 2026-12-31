@@ -162,7 +162,27 @@ def make_vision_handlers(
             found = ft.detect(frame)
             if not found:
                 return {"ok": False, "error": "No face detected in frame"}
-            face = found[0]  # largest
+
+            # Register the largest face that is NOT already recognized: the
+            # largest face in frame is often David standing behind the kid
+            # being taught, and registering him under the kid's name makes
+            # every later identify return the wrong person. If every face
+            # is already known, refuse instead of overwriting a stranger
+            # with a duplicate of someone already stored.
+            def _recognized(f):
+                try:
+                    return ft.identify(f["embedding"])
+                except TypeError:
+                    return ft.identify(f["embedding"])
+
+            unrecognized = [f for f in found if not _recognized(f)]
+            if not unrecognized:
+                return {
+                    "ok": False,
+                    "error": "Every face in frame is already known - move the new person closer or alone in frame",
+                    "known_faces": list(ft.known_faces.keys()),
+                }
+            face = unrecognized[0]  # largest unrecognized (detect sorts by area)
             ft.register_face(name, face["embedding"])
             known = list(ft.known_faces.keys())
         try:
@@ -264,6 +284,39 @@ FOLLOW_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "see what is around you through the camera."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+]
+
+
+TURN_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "turn_to",
+            "description": (
+                "Turn Reachy's head AND base toward a direction and STAY there - unlike look_left/look_right "
+                "(which drift back to center after a few seconds) and unlike look_around (which scans left, "
+                "center, right and returns). Use when asked to face left, face right, turn around, look that "
+                "way, or keep looking at something to one side. direction: 'left', 'right', or 'center' "
+                "(back to facing forward). degrees: how far to turn the head (10-45, default 35); the base "
+                "swivels up to 30 degrees the same way."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "description": "Which way to face: left, right, or center.",
+                        "enum": ["left", "right", "center"],
+                    },
+                    "degrees": {
+                        "type": "number",
+                        "description": "Head turn angle in degrees, 10-45 (default 35). Ignored for center.",
+                    },
+                },
+                "required": ["direction"],
+            },
         },
     },
 ]
@@ -381,6 +434,35 @@ def make_motion_handlers(
             return {"ok": False, "error": "Person follower is not enabled in this mode"}
         _woken()
         return follower.set_enabled(bool(enabled), person=str(person or ""))
+
+    @_guard
+    def turn_to(direction: str = "", degrees: float = 35.0, **_kw: Any) -> dict:
+        """Face a direction and stay there: persistent head gaze (hold_s=None,
+        so the tick never re-centers it) plus a persistent base yaw."""
+        if err := _ready():
+            return err
+        name = str(direction or "").strip().lower()
+        if name not in ("left", "right", "center"):
+            return {"ok": False, "error": f"Unknown direction: {direction}", "available": ["left", "right", "center"]}
+        _woken()
+        if name == "center":
+            motion.center()
+            return {"ok": True, "action": "turn_to", "direction": "center", "head_deg": 0.0, "base_deg": 0.0}
+        try:
+            head = max(10.0, min(45.0, float(degrees)))
+        except (TypeError, ValueError):
+            head = 35.0
+        sign = 1.0 if name == "left" else -1.0  # +yaw = left, same convention as look_left
+        body = sign * min(head, 30.0)  # base swivels less than the head (cable safety)
+        motion.look_at(sign * head, hold_s=None, source="tool")
+        motion.set_body_yaw(body)
+        return {
+            "ok": True,
+            "action": "turn_to",
+            "direction": name,
+            "head_deg": sign * head,
+            "base_deg": motion.body_yaw_deg,
+        }
 
     @_guard
     def look_around(**_kw: Any) -> dict:
@@ -577,6 +659,7 @@ def make_motion_handlers(
         "dance": dance,
         "follow_me": follow_me,
         "look_around": look_around,
+        "turn_to": turn_to,
     }
 
 
@@ -818,6 +901,78 @@ def make_web_handlers(
     return {"web_search": web_search, "get_weather": get_weather, "browse_page": browse_page}
 
 
+VOICE_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_voice",
+            "description": (
+                "Change Reachy's speaking voice. Available voices: default, hayley, little-my-90s. "
+                "Use this when asked to change voice, sound different, or use a different voice. "
+                "The change takes effect when the next session starts (a short reconnect)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "voice": {
+                        "type": "string",
+                        "description": "One of: default, hayley, little-my-90s.",
+                        "enum": ["default", "hayley", "little-my-90s"],
+                    }
+                },
+                "required": ["voice"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_voices",
+            "description": (
+                "List the voices Reachy can speak in and which one is current. "
+                "Available voices: default, hayley, little-my-90s. Use when asked "
+                "what voices are available or which voice Reachy is using."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+]
+
+
+def make_voice_handlers(*, get_voice: Callable[[], str], set_voice_fn: Callable[[str], bool]):
+    """MiniCPM voice tools. The known list is the bridge's installed voices
+    (MINICPM_VOICES); there is no server endpoint to query, so the schema
+    description and this list are the source of truth until the bridge grows
+    one. Deliberately NOT in shell.tools.STATE_CHANGING: MiniCPM mode has no
+    attention lease (confidence is always 1.0), and the dashboard AST gate
+    cannot see shell-native schemas."""
+    from .realtime.minicpm_client import MINICPM_VOICES
+
+    @_guard
+    def set_voice(voice: str = "", **_kw: Any) -> dict:
+        name = str(voice or "").strip().lower()
+        if name not in MINICPM_VOICES:
+            return {
+                "ok": False,
+                "error": f"Unknown voice: {voice}. Available voices: {', '.join(MINICPM_VOICES)}",
+                "available": list(MINICPM_VOICES),
+            }
+        if not set_voice_fn(name):
+            return {"ok": False, "error": "Voice control is not available right now", "available": list(MINICPM_VOICES)}
+        return {
+            "ok": True,
+            "voice": name,
+            "available": list(MINICPM_VOICES),
+            "note": "Voice takes effect on the next session reconnect.",
+        }
+
+    @_guard
+    def list_voices(**_kw: Any) -> dict:
+        return {"ok": True, "voices": list(MINICPM_VOICES), "current": get_voice()}
+
+    return {"set_voice": set_voice, "list_voices": list_voices}
+
+
 def build_handlers(
     robot,
     camera,
@@ -829,6 +984,7 @@ def build_handlers(
     faces=None,
     follower=None,
     speaker=None,
+    voice=None,
 ) -> tuple[list[dict], dict]:
     """(TOOLS, handlers) for the router. Never raises: a missing robot SDK or
     legacy package still yields a running shell with fewer tools."""
@@ -849,6 +1005,12 @@ def build_handlers(
     handlers.update(make_web_handlers())
     if speaker is not None:
         handlers.update(make_speaker_volume_handler(speaker))
+    if voice is not None:
+        # voice = (get_voice, set_voice) bound to the MiniCPM client in
+        # shell/__main__.py; only MiniCPM mode passes it, so the s2s stack
+        # never sees these tools.
+        get_voice, set_voice_fn = voice
+        handlers.update(make_voice_handlers(get_voice=get_voice, set_voice_fn=set_voice_fn))
     tools = list(TOOLS)
     if memories is not None:
         # shell-native memory replaces the legacy `remember` (it needed the
@@ -876,6 +1038,11 @@ def build_handlers(
     if follower is not None:
         follow_names = {t["function"]["name"] for t in FOLLOW_TOOL_SCHEMAS}
         tools = [t for t in tools if t.get("function", {}).get("name") not in follow_names] + FOLLOW_TOOL_SCHEMAS
+    turn_names = {t["function"]["name"] for t in TURN_TOOL_SCHEMAS}
+    tools = [t for t in tools if t.get("function", {}).get("name") not in turn_names] + TURN_TOOL_SCHEMAS
     tools = [t for t in tools if t.get("function", {}).get("name") != "get_weather"] + [WEATHER_TOOL_SCHEMA]
     tools = [t for t in tools if t.get("function", {}).get("name") != "browse_page"] + [BROWSE_TOOL_SCHEMA]
+    if voice is not None:
+        voice_names = {t["function"]["name"] for t in VOICE_TOOL_SCHEMAS}
+        tools = [t for t in tools if t.get("function", {}).get("name") not in voice_names] + VOICE_TOOL_SCHEMAS
     return tools, handlers

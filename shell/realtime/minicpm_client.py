@@ -55,6 +55,12 @@ DEFAULT_MAX_FRAME_W = 640
 DEFAULT_MAX_FRAME_H = 480
 DEFAULT_JPEG_QUALITY = 75
 DEFAULT_MAX_BUFFER_SECONDS = 3.0  # bound mic backlog so live audio stays fresh
+# Voices installed on the MiniCPM bridge (SGLang-Omni :8066; see the
+# minicpm_o5_5_sglang.yaml comment). "default" = the checkpoint's bundled
+# reference audio. New bridge voices land here when the other agent installs
+# them; list_voices reports this list, set_voice validates against it.
+MINICPM_VOICES: tuple[str, ...] = ("default", "hayley", "little-my-90s")
+DEFAULT_VOICE = "hayley"
 DEFAULT_CAMERA_STALE_S = 10.0
 DEFAULT_CAMERA_PROBE_S = 1.5
 MAX_SEEN_TOOL_CALLS = 512
@@ -149,6 +155,7 @@ def build_session_init_payload(
     tools: list[dict],
     fc_duplex: bool = True,
     generate_audio: bool = True,
+    voice: str = "",
     sliding_window_mode: str = "kv_surgery",
     context_max_units: int = 120,
     text_sink: int = 512,
@@ -167,6 +174,8 @@ def build_session_init_payload(
             "input_mode": input_mode,
             "system_prompt": instructions,
         }
+        if voice:
+            payload["voice"] = voice
         if sliding_window_mode:
             payload["config"] = {"sliding_window_mode": sliding_window_mode}
         return payload
@@ -182,6 +191,8 @@ def build_session_init_payload(
         "input_mode": input_mode,
         "system": system,
     }
+    if voice:
+        payload["voice"] = voice
     if sliding_window_mode == "kv_surgery":
         payload["config"] = {
             "sliding_window_mode": "kv_surgery",
@@ -231,6 +242,7 @@ class MiniCpmRealtimeClient:
         speaker,
         journal,
         model: str = "minicpm-o-5-5",
+        voice: str = DEFAULT_VOICE,
         api_key_env: str = "LLMC_API_KEY",
         fc_duplex: bool = True,
         generate_audio: bool = True,
@@ -257,6 +269,10 @@ class MiniCpmRealtimeClient:
     ) -> None:
         self.url = url
         self.model = model
+        self.voice = str(voice or DEFAULT_VOICE).strip().lower() or DEFAULT_VOICE
+        if self.voice not in MINICPM_VOICES:
+            log.warning("minicpm: unknown voice %r; falling back to %r", self.voice, DEFAULT_VOICE)
+            self.voice = DEFAULT_VOICE
         self.api_key_env = api_key_env
         self.instructions = instructions
         self.tools = list(tools)
@@ -393,6 +409,36 @@ class MiniCpmRealtimeClient:
             self.speaker.cancel_current()
         self._active_gen = None
 
+    def set_voice(self, voice: str) -> bool:
+        """Switch the per-session voice. Voice is a session.init field, so a
+        change only takes effect on the next session: this records the new
+        voice and resets the live session to reconnect with it. Thread-safe
+        (tool handlers run off the loop). False = unknown voice."""
+        name = str(voice or "").strip().lower()
+        if name not in MINICPM_VOICES:
+            return False
+        if self._loop is None:
+            self.voice = name
+            return True
+
+        def _do() -> None:
+            self.voice = name
+            if self._reset is not None:
+                self._reset.set()
+
+        try:
+            on_loop = asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            _do()
+        else:
+            try:
+                self._loop.call_soon_threadsafe(_do)
+            except RuntimeError:
+                self.voice = name
+        return True
+
     def reset_session(self, extra_instructions: str = "") -> None:
         if self._loop is None:
             return
@@ -514,6 +560,7 @@ class MiniCpmRealtimeClient:
             tools=self.tools if self.fc_duplex else [],
             fc_duplex=self.fc_duplex,
             generate_audio=self.generate_audio,
+            voice=self.voice,
         )
         await ws.send(json.dumps({"type": "session.init", "payload": payload}))
 
@@ -557,6 +604,7 @@ class MiniCpmRealtimeClient:
             backend="minicpm-o-5.5",
             session_id=self._session_id,
             mode=mode,
+            voice=self.voice,
             fc_duplex=self.fc_duplex,
             tool_count=len(self.tools) if self.fc_duplex else 0,
         )

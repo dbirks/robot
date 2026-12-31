@@ -978,3 +978,10 @@ def test_the_prompt_forbids_honorifics_in_every_room():
         for word in ("sir", "ma'am", "madam"):
             assert f'"{word}"' in text or f'"{word}"' in text, f"{env}: {word} not named"
         assert "I am at your service" in text, f"{env}: the register we actually heard is not banned"
+
+
+def test_minicpm_voice_defaults_to_hayley_and_env_overrides(monkeypatch):
+    monkeypatch.delenv("MINICPM_VOICE", raising=False)
+    assert ShellConfig().minicpm_voice == "hayley"
+    monkeypatch.setenv("MINICPM_VOICE", "little-my-90s")
+    assert ShellConfig().minicpm_voice == "little-my-90s"

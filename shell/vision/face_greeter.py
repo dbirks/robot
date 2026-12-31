@@ -22,7 +22,11 @@ log = logging.getLogger("shell.vision.face_greeter")
 DEFAULT_INTERVAL_S = 2.0
 DEFAULT_COOLDOWN_S = 120.0
 DEFAULT_CONFIRM_HITS = 2
-DEFAULT_THRESHOLD = 0.35
+# Matches FaceTracker.identify's default. 0.35 was tuned for adults and left
+# single-sample child registrations (Timmy, Forrest) scoring 0.30-0.34 on
+# ordinary angles, so the greeter saw faces every tick and greeted nobody.
+# Observed cross-person similarities stay <= 0.25, so 0.30 keeps margin.
+DEFAULT_THRESHOLD = 0.30
 
 
 def has_known_faces(path: Path) -> bool:
@@ -70,6 +74,7 @@ class FaceGreeter:
         self._thread: threading.Thread | None = None
         self._streaks: dict[str, int] = {}
         self._last_greeted: dict[str, float] = {}
+        self._unidentified_ticks = 0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -118,6 +123,14 @@ class FaceGreeter:
             if name:
                 seen_now.add(str(name))
 
+        if found and not seen_now:
+            # Faces are in frame but nobody matches: the one symptom that
+            # used to be invisible (only greeted names were journaled).
+            # Throttled: one line per 30 ticks (~60 s at 2 s) is enough to
+            # tell "kids don't match their stored embeddings" from "no faces".
+            self._unidentified_ticks += 1
+            if self._unidentified_ticks % 30 == 1:
+                log.info("face greeter: %d face(s) detected, none matched a known face", len(found))
         # Keep streaks only for faces seen on this tick (require consecutive hits).
         for name in list(self._streaks):
             if name not in seen_now:

@@ -184,6 +184,18 @@ async def amain(cfg: ShellConfig) -> None:
             journal=journal,
             should_run=lambda: not sleep.sleeping,
         )
+    # Voice tools bind to the MiniCPM client, which is built below; this holder
+    # is the bridge: handlers resolve the client lazily at call time.
+    voice_holder: dict = {"client": None}
+
+    def _get_voice() -> str:
+        client = voice_holder["client"]
+        return client.voice if client is not None else cfg.minicpm_voice
+
+    def _set_voice(name: str) -> bool:
+        client = voice_holder["client"]
+        return client.set_voice(name) if client is not None else False
+
     tools, handlers = build_handlers(
         robot,
         camera_stream,
@@ -194,6 +206,7 @@ async def amain(cfg: ShellConfig) -> None:
         faces=faces,
         follower=follower,
         speaker=speaker if use_minicpm else None,
+        voice=(_get_voice, _set_voice) if use_minicpm else None,
     )
     exclude = cfg.tools_exclude
     if use_minicpm and not cfg.tools_include and not cfg.tools_exclude:
@@ -396,6 +409,7 @@ async def amain(cfg: ShellConfig) -> None:
         client = MiniCpmRealtimeClient(
             cfg.minicpm_url,
             model=cfg.minicpm_model,
+            voice=cfg.minicpm_voice,
             api_key_env=cfg.minicpm_api_key_env,
             fc_duplex=cfg.minicpm_fc,
             instructions=lambda: base_prompt + memories.prompt_block(),
@@ -410,6 +424,7 @@ async def amain(cfg: ShellConfig) -> None:
             on_assistant_text=lambda text: memory.add("assistant", text),
             on_first_audio=lambda: motion.set_thinking(False),
         )
+        voice_holder["client"] = client
         if cfg.minicpm_camera:
             camera_stream.start()
             if not camera_stream.available:

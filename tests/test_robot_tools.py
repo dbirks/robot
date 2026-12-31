@@ -153,6 +153,9 @@ def test_face_tools_with_fake_tracker(tmp_path):
     faces = FakeFaces(found)
     h = make_vision_handlers(FakeCamera(frame), data_dir=tmp_path, faces=faces)
     assert h["identify_face"]() == {"ok": True, "faces": [{"name": "David", "recognized": True}], "count": 1}
+    # learn_face refuses a face that is already recognized (it would store
+    # David under Ana's name), so teach Ana from an unrecognized face.
+    faces.found = [{"bbox": [10, 10, 50, 50], "embedding": np.array([-1.0, 0.0])}]
     assert h["learn_face"](name="Ana")["known_faces"] == ["Ana"]
     assert (tmp_path / "face_thumbnails" / "Ana.jpg").exists()
     assert h["forget_face"](name="Ana")["ok"] is True
@@ -218,3 +221,72 @@ def test_motion_tools_drive_the_owner():
     motion._jobs.clear()
     assert h["nod"]()["ok"]  # any physical tool moves the same state back
     assert not motion.sleeping
+
+
+def test_voice_handlers_validate_and_list():
+    from shell.robot_tools import VOICE_TOOL_SCHEMAS, make_voice_handlers
+
+    current = ["hayley"]
+    calls = []
+
+    def set_voice_fn(name):
+        calls.append(name)
+        current[0] = name
+        return True
+
+    h = make_voice_handlers(get_voice=lambda: current[0], set_voice_fn=set_voice_fn)
+    assert h["list_voices"]() == {"ok": True, "voices": ["default", "hayley", "little-my-90s"], "current": "hayley"}
+    r = h["set_voice"](voice="little-my-90s")
+    assert r["ok"] and r["voice"] == "little-my-90s"
+    assert calls == ["little-my-90s"]
+    bad = h["set_voice"](voice="nobody")
+    assert bad["ok"] is False and bad["available"] == ["default", "hayley", "little-my-90s"]
+    assert calls == ["little-my-90s"]  # unknown voice never reaches the client
+    names = {t["function"]["name"] for t in VOICE_TOOL_SCHEMAS}
+    assert names == {"set_voice", "list_voices"}
+
+
+def test_turn_to_persists_head_and_base():
+    import random
+
+    from shell.motion import MotionOwner
+    from shell.robot_tools import TURN_TOOL_SCHEMAS, make_motion_handlers
+
+    class Mini:
+        pass
+
+    class Robot:
+        mini = Mini()
+        connected = True
+
+    robot = Robot()
+    motion = MotionOwner(robot, rng=random.Random(0))
+    h = make_motion_handlers(robot, motion, rng=random.Random(0))
+    out = h["turn_to"](direction="left", degrees=35.0)
+    assert out["ok"] and out["head_deg"] == 35.0 and out["base_deg"] == pytest.approx(30.0)
+    assert motion.gaze_target_yaw_deg == pytest.approx(35.0)
+    assert motion.body_yaw_deg == pytest.approx(30.0)
+    # Persistent: ticks never re-center it (unlike look_left's 6 s hold).
+    for _ in range(10):
+        motion.tick()
+    assert motion.gaze_target_yaw_deg == pytest.approx(35.0)
+    out = h["turn_to"](direction="right", degrees=20.0)
+    assert out["head_deg"] == -20.0 and out["base_deg"] == -20.0
+    assert h["turn_to"](direction="sideways")["ok"] is False
+    assert h["turn_to"](direction="center")["ok"] and motion.gaze_target_yaw_deg == pytest.approx(0.0)
+    assert {t["function"]["name"] for t in TURN_TOOL_SCHEMAS} == {"turn_to"}
+
+
+def test_learn_face_picks_largest_unrecognized_not_largest_overall(tmp_path):
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    # Largest face is David (recognized); the smaller one is the new kid.
+    found = [
+        {"bbox": [0, 0, 80, 80], "embedding": np.array([1.0, 0.0])},
+        {"bbox": [10, 10, 40, 40], "embedding": np.array([-1.0, 0.0])},
+    ]
+    faces = FakeFaces(found)
+    h = make_vision_handlers(FakeCamera(frame), data_dir=tmp_path, faces=faces)
+    out = h["learn_face"](name="Timmy")
+    assert out["ok"] and out["name"] == "Timmy"
+    # Registered the unrecognized embedding, not David's.
+    assert np.allclose(faces.known_faces["Timmy"], np.array([-1.0, 0.0]))

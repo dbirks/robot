@@ -87,7 +87,15 @@ class FaceTracker:
         return (int(cx * w), int(cy * h))
 
     def register_face(self, name: str, embedding: np.ndarray):
-        self.known_faces[name] = embedding / np.linalg.norm(embedding)
+        emb = embedding / np.linalg.norm(embedding)
+        if name in self.known_faces:
+            # Re-registration averages with the stored sample instead of
+            # replacing it: one frame's embedding is a noisy estimate, and
+            # averaging is what makes a kid who only ever matched at 0.3
+            # start matching at 0.35+ on ordinary angles.
+            emb = self.known_faces[name] + emb
+            emb = emb / np.linalg.norm(emb)
+        self.known_faces[name] = emb
         self._save_faces()
         log.info("Registered face: %s", name)
 
