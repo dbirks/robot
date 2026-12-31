@@ -348,72 +348,71 @@ class CameraGrabber:
         self._index = None
 
 
-class GstIpcGrabber:
-    """Frame source for the wireless unit: the daemon owns the CSI camera
-    (libcamera/unicam, no usable V4L2 node) and publishes BGR frames on a
-    Unix domain socket (``/tmp/reachymini_camera_socket``). Reads them with
-    a GStreamer ``unixfdsrc`` pipeline instead of opening a device, keeping
-    the shell's `no_media` connection (audio stays on ALSA, ADR 0002).
-    The daemon media server must be acquired first (``POST
-    /api/media/acquire`` - the no_media connect releases it) or the socket
-    never appears. Duck-typed like `CameraGrabber`: only `grab()`, so
-    `CameraStream._sample` uses it open-per-sample."""
+class RpicamGrabber:
+    """Frame source for the wireless unit: the CSI camera is a libcamera
+    sensor (unicam), not a usable V4L2 node, and the daemon's media server
+    monopolises the mic when acquired - so instead of either, read a
+    persistent ``rpicam-vid`` MJPEG stream on stdout (the daemon's
+    `no_media` release leaves the sensor free). Duck-typed like
+    `CameraGrabber`: only `grab()`, so `CameraStream._sample` uses it
+    open-per-sample. Each `grab()` returns the next complete JPEG frame
+    from the stream; a dead stream restarts on the next call."""
 
-    def __init__(self, socket_path: str = "/tmp/reachymini_camera_socket") -> None:
-        self.socket_path = socket_path
-        self._pipe = None
-        self._sink = None
+    def __init__(self, width: int = 640, height: int = 480, *, run_cmd=None) -> None:
+        self.width = width
+        self.height = height
+        self._run_cmd = run_cmd
+        self._proc = None
+        self._buf = bytearray()
 
-    def _ensure_pipeline(self):
-        if self._pipe is not None:
+    def _ensure_stream(self):
+        if self._proc is not None and self._proc.poll() is None:
             return
-        import gi
+        import subprocess
 
-        gi.require_version("Gst", "1.0")
-        from gi.repository import Gst
-
-        Gst.init(None)
-        pipe = Gst.parse_launch(
-            f"unixfdsrc socket-path={self.socket_path} ! videoconvert ! "
-            "video/x-raw,format=BGR ! appsink name=sink max-buffers=1 drop=true"
+        run = self._run_cmd or subprocess.Popen
+        self._proc = run(
+            [
+                "rpicam-vid",
+                "--width",
+                str(self.width),
+                "--height",
+                str(self.height),
+                "--codec",
+                "mjpeg",
+                "--output",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        sink = pipe.get_by_name("sink")
-        if sink is None:
-            raise RuntimeError("GStreamer appsink not found")
-        pipe.set_state(Gst.State.PLAYING)
-        self._pipe, self._sink = pipe, sink
+        self._buf = bytearray()
 
     def grab(self):
+        import cv2
         import numpy as np
 
-        try:
-            self._ensure_pipeline()
-            from gi.repository import Gst
-
-            sample = self._sink.emit("try-pull-sample", 2_000_000_000)  # 2 s
-            if sample is None:
-                raise RuntimeError("No frame from daemon IPC socket")
-            caps = sample.get_caps()
-            struct = caps.get_structure(0)
-            width, height = struct.get_value("width"), struct.get_value("height")
-            buf = sample.get_buffer()
-            data = buf.extract_dup(0, buf.get_size())
-            return np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3)).copy()
-        except Exception:
-            # A dead pipeline (daemon restarted, socket recreated) must not
-            # poison every later sample: drop it and rebuild next time.
-            self._drop_pipeline()
-            raise
-
-    def _drop_pipeline(self):
-        if self._pipe is not None:
-            try:
-                from gi.repository import Gst
-
-                self._pipe.set_state(Gst.State.NULL)
-            except Exception:
-                pass
-        self._pipe = self._sink = None
+        self._ensure_stream()
+        # Read until a complete JPEG (SOI ... EOI) is buffered.
+        while True:
+            start = self._buf.find(b"\xff\xd8")
+            if start >= 0:
+                end = self._buf.find(b"\xff\xd9", start + 2)
+                if end >= 0:
+                    jpeg = bytes(self._buf[start : end + 2])
+                    del self._buf[: end + 2]
+                    frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is not None:
+                        return frame
+                    continue
+            chunk = self._proc.stdout.read(65536)
+            if not chunk:
+                self._proc = None
+                raise RuntimeError("rpicam-vid stream ended")
+            self._buf.extend(chunk)
+            if len(self._buf) > 4 * 1024 * 1024:
+                self._buf = bytearray()
+                raise RuntimeError("rpicam-vid stream produced no complete frame")
 
 
 class CameraStream:

@@ -462,13 +462,24 @@ def test_a_warmup_timeout_is_one_journal_row_with_a_reason_not_a_traceback_per_f
     assert cap.reads == 3 and len(journal.find("camera.disabled")) == 1  # retried, quietly
 
 
-def test_gst_ipc_grabber_fails_closed_without_a_socket(tmp_path):
-    pytest.importorskip("gi")
-    from shell.camera import GstIpcGrabber
+def test_rpicam_grabber_decodes_a_jpeg_stream():
+    import io
 
-    # No daemon socket at this path: grab() must raise (never return a
-    # stale/None frame) and drop the broken pipeline for a clean retry.
-    g = GstIpcGrabber(str(tmp_path / "no-such-socket"))
-    with pytest.raises(Exception):
-        g.grab()
-    assert g._pipe is None
+    import cv2
+    import numpy as np
+
+    from shell.camera import RpicamGrabber
+
+    ok, jpeg = cv2.imencode(".jpg", np.zeros((8, 8, 3), dtype=np.uint8))
+    assert ok
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = io.BytesIO(jpeg.tobytes() + b"trailing")
+
+        def poll(self):
+            return None
+
+    g = RpicamGrabber(run_cmd=lambda *a, **k: FakeProc())
+    frame = g.grab()
+    assert frame.shape == (8, 8, 3)
