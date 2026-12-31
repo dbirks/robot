@@ -65,6 +65,18 @@ class RobotLink:
                 timeout=self.timeout_s,
             )
             log.info("connected to Reachy Mini daemon at %s", self.config.reachy_host)
+            # The wireless daemon boots with --no-wake-up-on-start, so its
+            # motor control sits Disabled until something enables it (the
+            # face stays folded and `ready` stays false). Enable it here,
+            # best effort: a daemon that already wakes itself (USB Lite)
+            # just re-asserts Enabled. Never raises.
+            try:
+                import requests
+
+                r = requests.post(f"{self.daemon_url}/api/motors/set_mode/enabled", timeout=5.0)
+                log.info("motor mode enabled: %s", r.text[:80])
+            except Exception as e:
+                log.warning("motor enable failed: %r", e)
         except Exception as e:
             self.mini = None
             log.warning("Reachy Mini not connected (%r); robot tools will report it", e)

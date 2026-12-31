@@ -290,3 +290,30 @@ def test_learn_face_picks_largest_unrecognized_not_largest_overall(tmp_path):
     assert out["ok"] and out["name"] == "Timmy"
     # Registered the unrecognized embedding, not David's.
     assert np.allclose(faces.known_faces["Timmy"], np.array([-1.0, 0.0]))
+
+
+def test_robot_connect_enables_motors(monkeypatch, journal):
+    import reachy_mini
+    from shell.robot import RobotLink
+
+    calls = []
+
+    class FakeMini:
+        def __init__(self, **kwargs):
+            calls.append(("connect", kwargs))
+
+    monkeypatch.setattr(reachy_mini, "ReachyMini", FakeMini)
+
+    import requests
+
+    monkeypatch.setattr(
+        requests, "post", lambda url, timeout=None: calls.append(("post", url)) or _FakeResp()
+    )
+
+    class _FakeResp:
+        text = '{"status": "ok"}'
+
+    robot = RobotLink(journal)
+    assert robot.connect() is True
+    assert calls[0] == ("connect", {"host": robot.config.reachy_host, "media_backend": "no_media", "timeout": 5.0})
+    assert calls[1] == ("post", f"{robot.daemon_url}/api/motors/set_mode/enabled")
