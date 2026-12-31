@@ -363,9 +363,12 @@ def test_restore_hardware_volume_parses_hw_card(monkeypatch):
     calls = []
     monkeypatch.setattr("subprocess.run", lambda *a, **k: calls.append(a[0]) or None)
     _restore_hardware_volume("Reachy Mini Audio: USB Audio (hw:0,0)")
-    assert calls == [["amixer", "-c", "0", "set", "PCM", "100%"]]
+    assert calls == [
+        ["amixer", "-c", "0", "set", "PCM", "100%"],
+        ["amixer", "-c", "0", "set", "PCM,1", "100%"],
+    ]
     _restore_hardware_volume("Reachy Mini Audio Analog Stereo")
-    assert len(calls) == 1  # PipeWire names have no hw: card: untouched
+    assert len(calls) == 2  # PipeWire names have no hw: card: untouched
 
 
 def test_set_volume_reports_percent_of_ceiling(journal):

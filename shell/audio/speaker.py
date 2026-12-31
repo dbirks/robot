@@ -25,25 +25,27 @@ PRIORITY = {"tts": 0, "ack": 1, "sound": 2}
 
 
 def _restore_hardware_volume(device_name: str) -> None:
-    """Set the ALSA card's PCM to 100% when the device is a direct
-    ``hw:N,M`` (the wireless unit's card boots at 62% / -23 dB, and the
-    shell's software gain alone can't compensate). Best effort: no-op
-    for PipeWire-named devices or when amixer is missing."""
+    """Set the ALSA card's PCM stages to 100% when the device is a direct
+    ``hw:N,M``. The XMOS card has two: PCM,0 (boots at 62% / -23 dB) and
+    PCM,1 (boots at 67% / -20 dB) - both must be maxed or the shell's
+    software gain alone can't compensate. Best effort: no-op for
+    PipeWire-named devices or when amixer is missing."""
     import re
     import subprocess
 
     match = re.search(r"\(hw:(\d+),", device_name or "")
     if not match:
         return
-    try:
-        subprocess.run(
-            ["amixer", "-c", match.group(1), "set", "PCM", "100%"],
-            capture_output=True,
-            timeout=5.0,
-            check=False,
-        )
-    except Exception:
-        pass
+    for control in ("PCM", "PCM,1"):
+        try:
+            subprocess.run(
+                ["amixer", "-c", match.group(1), "set", control, "100%"],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:
+            pass
 
 
 @dataclass
