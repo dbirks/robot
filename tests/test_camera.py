@@ -460,3 +460,25 @@ def test_a_warmup_timeout_is_one_journal_row_with_a_reason_not_a_traceback_per_f
     clock.advance(CameraGrabber.REOPEN_BACKOFF_S * 2)  # the doubled backoff expires
     assert stream._poll_once() is False
     assert cap.reads == 3 and len(journal.find("camera.disabled")) == 1  # retried, quietly
+
+
+def test_sdk_media_grabber_returns_frames_and_fails_closed():
+    import numpy as np
+
+    from shell.camera import SdkMediaGrabber
+
+    class FakeMedia:
+        def __init__(self, frame):
+            self._frame = frame
+
+        def get_frame(self):
+            return self._frame
+
+    frame = np.zeros((4, 5, 3), dtype=np.uint8)
+    assert SdkMediaGrabber(lambda: FakeMedia(frame)).grab() is frame
+    import pytest
+
+    with pytest.raises(RuntimeError, match="not connected"):
+        SdkMediaGrabber(lambda: None).grab()
+    with pytest.raises(RuntimeError, match="No frame"):
+        SdkMediaGrabber(lambda: FakeMedia(None)).grab()

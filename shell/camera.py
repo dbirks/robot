@@ -348,6 +348,32 @@ class CameraGrabber:
         self._index = None
 
 
+class SdkMediaGrabber:
+    """Frame source for the wireless unit: the daemon owns the CSI camera
+    (libcamera/unicam, no usable V4L2 node), so frames come from the SDK
+    media backend over the daemon's local IPC socket
+    (``ReachyMini(media_backend="local").media.get_frame()``) instead of
+    opening a device. Duck-typed like `CameraGrabber`: only `grab()`, so
+    `CameraStream._sample` uses it open-per-sample. Requires the daemon
+    media to be acquired (the `local` backend does that on connect; a
+    `no_media` RobotLink releases it and the socket never appears).
+    """
+
+    def __init__(self, media_getter) -> None:
+        # media_getter() -> MediaManager-like object with get_frame(), or
+        # None when the robot is not connected yet.
+        self._media_getter = media_getter
+
+    def grab(self):
+        media = self._media_getter()
+        if media is None:
+            raise RuntimeError("Robot not connected")
+        frame = media.get_frame()
+        if frame is None:
+            raise RuntimeError("No frame from daemon media backend")
+        return frame
+
+
 class CameraStream:
     """The one continuous frame source: `latest()` for readers, one poll thread.
 

@@ -32,7 +32,7 @@ from .attention import (
 from .audio import MicOwner, SpeakerOwner
 from .audio.xmos_tuning import XmosTuner
 from .audio.xmos_watchdog import XmosWatchdog, reboot_xmos
-from .camera import CameraGrabber, CameraStream
+from .camera import CameraGrabber, CameraStream, SdkMediaGrabber
 from .config import DEFAULT_MINICPM_INSTRUCTIONS, MINICPM_DEFAULT_EXCLUDES, REACHY_ENV_VAR, ShellConfig
 from .conversation import ConversationMemory, Turn, llm_extract_facts, llm_summarize
 from .env import EnvError, config_to_dict, load_config, persona_report
@@ -121,7 +121,12 @@ async def amain(cfg: ShellConfig) -> None:
 
     robot = RobotLink(journal)
     await asyncio.to_thread(robot.connect)  # robot absent -> tools say so, shell runs
-    camera = CameraGrabber(robot.daemon_url)
+    if os.getenv("REACHY_MEDIA_BACKEND", "").strip().lower() == "local":
+        # Wireless unit: the CSI camera lives behind the daemon's IPC socket,
+        # so frames come from the SDK media backend, not /dev/videoN.
+        camera = SdkMediaGrabber(lambda: robot.media)
+    else:
+        camera = CameraGrabber(robot.daemon_url)
     # One continuous frame owner when the greeter is on (ADR 0002): the poller and
     # the vision tools both read it, so exactly one thing ever opens the device.
     # It degrades to `available = False` with no camera and nobody else notices.

@@ -41,14 +41,27 @@ class RobotLink:
     def daemon_url(self) -> str:
         return f"http://{self.config.reachy_host}:8000"
 
+    @property
+    def media(self):
+        """SDK MediaManager when connected (used by SdkMediaGrabber on the
+        wireless unit, whose camera only exists behind the daemon)."""
+        return getattr(self.mini, "media", None) if self.mini is not None else None
+
     def connect(self) -> bool:
         """Best effort; returns whether a robot is attached. Never raises."""
         try:
             from reachy_mini import ReachyMini
 
+            # no_media (default): this process owns audio and the daemon
+            # releases camera/mic for direct V4L2 access (USB Lite).
+            # local (wireless): the CSI camera only exists behind the
+            # daemon's IPC socket, so the SDK media backend must stay up;
+            # a no_media connection releases it and get_frame() returns
+            # None forever. REACHY_MEDIA_BACKEND=local on the wireless unit.
+            backend = os.getenv("REACHY_MEDIA_BACKEND", "no_media").strip() or "no_media"
             self.mini = ReachyMini(
                 host=self.config.reachy_host,
-                media_backend="no_media",
+                media_backend=backend,
                 timeout=self.timeout_s,
             )
             log.info("connected to Reachy Mini daemon at %s", self.config.reachy_host)

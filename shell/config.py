@@ -257,6 +257,10 @@ class ShellConfig:
     # "little-my-90s"); sent in session.init. Set in .env; the code default
     # only covers a bare launch with no .env at all.
     minicpm_voice: str = field(default_factory=lambda: _env("MINICPM_VOICE", "hayley"))
+    # SDK media backend for the RobotLink connection: "no_media" (default,
+    # USB Lite - direct V4L2) or "local" (wireless - daemon IPC socket;
+    # no_media releases the media server and the camera never appears).
+    media_backend: str = field(default_factory=lambda: _env("REACHY_MEDIA_BACKEND", "no_media"))
     minicpm_api_key_env: str = field(default_factory=lambda: _env("MINICPM_API_KEY_ENV", "LLMC_API_KEY"))
     minicpm_fc: bool = field(default_factory=lambda: _bool_env("MINICPM_FC", "1"))
     minicpm_camera: bool = field(default_factory=lambda: _bool_env("MINICPM_CAMERA", "1"))
