@@ -199,7 +199,14 @@ async def amain(cfg: ShellConfig) -> None:
 
     def _set_voice(name: str) -> bool:
         client = voice_holder["client"]
-        return client.set_voice(name) if client is not None else False
+        if client is None or not client.set_voice(name):
+            return False
+        # Persist so the voice survives a restart (MINICPM_VOICE is only
+        # the fallback when no saved choice exists).
+        from .voice_persist import save_voice
+
+        save_voice(cfg.data_dir, name)
+        return True
 
     tools, handlers = build_handlers(
         robot,
@@ -412,10 +419,15 @@ async def amain(cfg: ShellConfig) -> None:
         base_prompt = (
             cfg.instructions if os.environ.get("REACHY_INSTRUCTIONS", "").strip() else DEFAULT_MINICPM_INSTRUCTIONS
         )
+        from .voice_persist import load_voice
+
+        start_voice = load_voice(cfg.data_dir, cfg.minicpm_voice)
+        if start_voice != cfg.minicpm_voice:
+            log.info("restored persisted voice: %s", start_voice)
         client = MiniCpmRealtimeClient(
             cfg.minicpm_url,
             model=cfg.minicpm_model,
-            voice=cfg.minicpm_voice,
+            voice=start_voice,
             api_key_env=cfg.minicpm_api_key_env,
             fc_duplex=cfg.minicpm_fc,
             instructions=lambda: base_prompt + memories.prompt_block(),
