@@ -235,7 +235,11 @@ def test_voice_handlers_validate_and_list():
         return True
 
     h = make_voice_handlers(get_voice=lambda: current[0], set_voice_fn=set_voice_fn)
-    assert h["list_voices"]() == {"ok": True, "voices": ["default", "hayley", "little-my-90s"], "current": "hayley"}
+    assert h["list_voices"]() == {
+        "ok": True,
+        "voices": ["default", "hayley", "little-my-90s", "hayley-parent-trap"],
+        "current": "hayley",
+    }
     r = h["set_voice"](voice="little-my-90s")
     assert r["ok"] and r["voice"] == "little-my-90s"
     assert calls == ["little-my-90s"]
