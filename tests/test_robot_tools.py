@@ -244,7 +244,12 @@ def test_voice_handlers_validate_and_list():
     assert r["ok"] and r["voice"] == "little-my-90s"
     assert calls == ["little-my-90s"]
     bad = h["set_voice"](voice="nobody")
-    assert bad["ok"] is False and bad["available"] == ["default", "hayley", "little-my-90s"]
+    assert bad["ok"] is False and bad["available"] == [
+        "default",
+        "hayley",
+        "little-my-90s",
+        "hayley-parent-trap",
+    ]
     assert calls == ["little-my-90s"]  # unknown voice never reaches the client
     names = {t["function"]["name"] for t in VOICE_TOOL_SCHEMAS}
     assert names == {"set_voice", "list_voices"}
