@@ -52,16 +52,16 @@ class RobotLink:
         try:
             from reachy_mini import ReachyMini
 
-            # no_media (default): this process owns audio and the daemon
-            # releases camera/mic for direct V4L2 access (USB Lite).
-            # local (wireless): the CSI camera only exists behind the
-            # daemon's IPC socket, so the SDK media backend must stay up;
-            # a no_media connection releases it and get_frame() returns
-            # None forever. REACHY_MEDIA_BACKEND=local on the wireless unit.
-            backend = os.getenv("REACHY_MEDIA_BACKEND", "no_media").strip() or "no_media"
+            # Always no_media: this process owns audio (ADR 0002) and the
+            # daemon releases camera/mic for direct access. On the wireless
+            # unit the CSI camera only exists behind the daemon's IPC
+            # socket, so shell/camera.py reads it with a GStreamer
+            # unixfdsrc pipeline (GstIpcGrabber) after POSTing
+            # /api/media/acquire - the SDK's LOCAL backend also grabs
+            # audio via GStreamer and fights the ALSA owners.
             self.mini = ReachyMini(
                 host=self.config.reachy_host,
-                media_backend=backend,
+                media_backend="no_media",
                 timeout=self.timeout_s,
             )
             log.info("connected to Reachy Mini daemon at %s", self.config.reachy_host)

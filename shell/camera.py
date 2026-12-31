@@ -348,30 +348,72 @@ class CameraGrabber:
         self._index = None
 
 
-class SdkMediaGrabber:
+class GstIpcGrabber:
     """Frame source for the wireless unit: the daemon owns the CSI camera
-    (libcamera/unicam, no usable V4L2 node), so frames come from the SDK
-    media backend over the daemon's local IPC socket
-    (``ReachyMini(media_backend="local").media.get_frame()``) instead of
-    opening a device. Duck-typed like `CameraGrabber`: only `grab()`, so
-    `CameraStream._sample` uses it open-per-sample. Requires the daemon
-    media to be acquired (the `local` backend does that on connect; a
-    `no_media` RobotLink releases it and the socket never appears).
-    """
+    (libcamera/unicam, no usable V4L2 node) and publishes BGR frames on a
+    Unix domain socket (``/tmp/reachymini_camera_socket``). Reads them with
+    a GStreamer ``unixfdsrc`` pipeline instead of opening a device, keeping
+    the shell's `no_media` connection (audio stays on ALSA, ADR 0002).
+    The daemon media server must be acquired first (``POST
+    /api/media/acquire`` - the no_media connect releases it) or the socket
+    never appears. Duck-typed like `CameraGrabber`: only `grab()`, so
+    `CameraStream._sample` uses it open-per-sample."""
 
-    def __init__(self, media_getter) -> None:
-        # media_getter() -> MediaManager-like object with get_frame(), or
-        # None when the robot is not connected yet.
-        self._media_getter = media_getter
+    def __init__(self, socket_path: str = "/tmp/reachymini_camera_socket") -> None:
+        self.socket_path = socket_path
+        self._pipe = None
+        self._sink = None
+
+    def _ensure_pipeline(self):
+        if self._pipe is not None:
+            return
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        Gst.init(None)
+        pipe = Gst.parse_launch(
+            f"unixfdsrc socket-path={self.socket_path} ! videoconvert ! "
+            "video/x-raw,format=BGR ! appsink name=sink max-buffers=1 drop=true"
+        )
+        sink = pipe.get_by_name("sink")
+        if sink is None:
+            raise RuntimeError("GStreamer appsink not found")
+        pipe.set_state(Gst.State.PLAYING)
+        self._pipe, self._sink = pipe, sink
 
     def grab(self):
-        media = self._media_getter()
-        if media is None:
-            raise RuntimeError("Robot not connected")
-        frame = media.get_frame()
-        if frame is None:
-            raise RuntimeError("No frame from daemon media backend")
-        return frame
+        import numpy as np
+
+        try:
+            self._ensure_pipeline()
+            from gi.repository import Gst
+
+            sample = self._sink.emit("try-pull-sample", 2_000_000_000)  # 2 s
+            if sample is None:
+                raise RuntimeError("No frame from daemon IPC socket")
+            caps = sample.get_caps()
+            struct = caps.get_structure(0)
+            width, height = struct.get_value("width"), struct.get_value("height")
+            buf = sample.get_buffer()
+            data = buf.extract_dup(0, buf.get_size())
+            return np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3)).copy()
+        except Exception:
+            # A dead pipeline (daemon restarted, socket recreated) must not
+            # poison every later sample: drop it and rebuild next time.
+            self._drop_pipeline()
+            raise
+
+    def _drop_pipeline(self):
+        if self._pipe is not None:
+            try:
+                from gi.repository import Gst
+
+                self._pipe.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+        self._pipe = self._sink = None
 
 
 class CameraStream:

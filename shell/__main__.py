@@ -32,7 +32,7 @@ from .attention import (
 from .audio import MicOwner, SpeakerOwner
 from .audio.xmos_tuning import XmosTuner
 from .audio.xmos_watchdog import XmosWatchdog, reboot_xmos
-from .camera import CameraGrabber, CameraStream, SdkMediaGrabber
+from .camera import CameraGrabber, CameraStream, GstIpcGrabber
 from .config import DEFAULT_MINICPM_INSTRUCTIONS, MINICPM_DEFAULT_EXCLUDES, REACHY_ENV_VAR, ShellConfig
 from .conversation import ConversationMemory, Turn, llm_extract_facts, llm_summarize
 from .env import EnvError, config_to_dict, load_config, persona_report
@@ -122,9 +122,16 @@ async def amain(cfg: ShellConfig) -> None:
     robot = RobotLink(journal)
     await asyncio.to_thread(robot.connect)  # robot absent -> tools say so, shell runs
     if os.getenv("REACHY_MEDIA_BACKEND", "").strip().lower() == "local":
-        # Wireless unit: the CSI camera lives behind the daemon's IPC socket,
-        # so frames come from the SDK media backend, not /dev/videoN.
-        camera = SdkMediaGrabber(lambda: robot.media)
+        # Wireless unit: the CSI camera lives behind the daemon's IPC socket.
+        # The no_media connect just released the media server, so re-acquire
+        # it (best effort; the grabber retries on every sample anyway).
+        try:
+            import requests
+
+            requests.post(f"{robot.daemon_url}/api/media/acquire", timeout=5.0)
+        except Exception as e:
+            log.warning("media acquire failed: %r", e)
+        camera = GstIpcGrabber()
     else:
         camera = CameraGrabber(robot.daemon_url)
     # One continuous frame owner when the greeter is on (ADR 0002): the poller and
