@@ -101,6 +101,13 @@ def fact_mining(cfg: ShellConfig, memories: MemoryStore) -> tuple[FactExtractor 
     )
 
 
+def _load_start_gain(cfg: ShellConfig) -> float:
+    """Persisted set_volume choice, else the REACHY_SPEAKER_GAIN default."""
+    from .volume_persist import load_gain
+
+    return load_gain(cfg.data_dir, cfg.speaker_gain, cfg.speaker_gain_max)
+
+
 async def amain(cfg: ShellConfig) -> None:
     journal = Journal(cfg.journal_path, env=cfg.env)  # env on every event (A4)
     sleep = SleepState(journal)  # the one asleep flag: head and microphone (issue #36)
@@ -116,7 +123,7 @@ async def amain(cfg: ShellConfig) -> None:
         device=cfg.speaker_device,
         journal=journal,
         asleep=lambda: sleep.sleeping,  # asleep means the mouth too, not only the ears
-        gain=cfg.speaker_gain if cfg.realtime_backend == "minicpm" else 1.0,
+        gain=(_load_start_gain(cfg) if cfg.realtime_backend == "minicpm" else 1.0),
     )
 
     robot = RobotLink(journal)
@@ -197,6 +204,11 @@ async def amain(cfg: ShellConfig) -> None:
         client = voice_holder["client"]
         return client.voice if client is not None else cfg.minicpm_voice
 
+    def _persist_gain(gain: float) -> None:
+        from .volume_persist import save_gain
+
+        save_gain(cfg.data_dir, gain, cfg.speaker_gain_max)
+
     def _set_voice(name: str) -> bool:
         client = voice_holder["client"]
         if client is None or not client.set_voice(name):
@@ -221,6 +233,7 @@ async def amain(cfg: ShellConfig) -> None:
         voice=(_get_voice, _set_voice) if use_minicpm else None,
         journal=journal,
         gain_max=cfg.speaker_gain_max,
+        persist_gain=_persist_gain if use_minicpm else None,
     )
     exclude = cfg.tools_exclude
     if use_minicpm and not cfg.tools_include and not cfg.tools_exclude:
