@@ -59,7 +59,7 @@ DEFAULT_MAX_BUFFER_SECONDS = 3.0  # bound mic backlog so live audio stays fresh
 # minicpm_o5_5_sglang.yaml comment). "default" = the checkpoint's bundled
 # reference audio. New bridge voices land here when the other agent installs
 # them; list_voices reports this list, set_voice validates against it.
-MINICPM_VOICES: tuple[str, ...] = ("default", "hayley", "little-my-90s")
+MINICPM_VOICES: tuple[str, ...] = ("default", "hayley", "little-my-90s", "hayley-parent-trap")
 DEFAULT_VOICE = "hayley"
 DEFAULT_CAMERA_STALE_S = 10.0
 DEFAULT_CAMERA_PROBE_S = 1.5

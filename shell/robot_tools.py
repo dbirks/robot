@@ -932,7 +932,7 @@ VOICE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "set_voice",
             "description": (
-                "Change Reachy's speaking voice. Available voices: default, hayley, little-my-90s. "
+                "Change Reachy's speaking voice. Available voices: default, hayley, little-my-90s, hayley-parent-trap. "
                 "Use this when asked to change voice, sound different, or use a different voice. "
                 "The change takes effect when the next session starts (a short reconnect)."
             ),
@@ -941,8 +941,8 @@ VOICE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "voice": {
                         "type": "string",
-                        "description": "One of: default, hayley, little-my-90s.",
-                        "enum": ["default", "hayley", "little-my-90s"],
+                        "description": "One of: default, hayley, little-my-90s, hayley-parent-trap.",
+                        "enum": ["default", "hayley", "little-my-90s", "hayley-parent-trap"],
                     }
                 },
                 "required": ["voice"],
@@ -955,7 +955,7 @@ VOICE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "list_voices",
             "description": (
                 "List the voices Reachy can speak in and which one is current. "
-                "Available voices: default, hayley, little-my-90s. Use when asked "
+                "Available voices: default, hayley, little-my-90s, hayley-parent-trap. Use when asked "
                 "what voices are available or which voice Reachy is using."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
