@@ -670,7 +670,12 @@ def make_speaker_volume_handler(speaker, journal=None):
 
     # hayley-long peaks around 0.12-0.16 (-16 to -18 dBFS), ~5-6x quieter than
     # the old Qwen3-TTS stream (-1.94 dBFS), so 5.0x lands cleanly near 0.6-0.8.
+    # Reported as a plain 0-100% of this ceiling (hardware PCM is pinned at
+    # 100% by SpeakerOwner.open), so "500%" never appears to the model.
     ALSA_MAX_GAIN = 6.0
+
+    def _percent(gain: float) -> int:
+        return round(gain / ALSA_MAX_GAIN * 100)
 
     @_guard
     def set_volume(level: str = "louder", **_kw: Any) -> dict:
@@ -678,21 +683,26 @@ def make_speaker_volume_handler(speaker, journal=None):
         if V.is_read_request(level):
             return {
                 "ok": True,
-                "volume_percent": round(current * 100),
+                "volume_percent": _percent(current),
                 "changed": False,
                 "at_max": current >= ALSA_MAX_GAIN,
                 "at_min": current <= V.MIN_GAIN,
-                "ceiling_percent": round(ALSA_MAX_GAIN * 100),
+                "ceiling_percent": 100,
             }
         key = str(level).strip().lower()
         if key in V.STEPS:
             target = V.clamp_gain(current * V.STEPS[key], ceiling=ALSA_MAX_GAIN)
         elif key in V.NAMED:
             target = V.clamp_gain(V.NAMED[key] * 4.0, ceiling=ALSA_MAX_GAIN)
+        elif "%" in key or _is_percent_number(key):
+            try:
+                target = V.clamp_gain(float(key.rstrip("% ")) / 100.0 * ALSA_MAX_GAIN, ceiling=ALSA_MAX_GAIN)
+            except ValueError:
+                return {"ok": False, "error": f"Unknown volume level: {level}. Try: louder, quieter, or '80%'"}
         else:
             parsed = V.parse_level(key)
             if parsed is None:
-                return {"ok": False, "error": f"Unknown volume level: {level}. Try: louder, quieter, or '350%'"}
+                return {"ok": False, "error": f"Unknown volume level: {level}. Try: louder, quieter, or '80%'"}
             target = V.clamp_gain(parsed, ceiling=ALSA_MAX_GAIN)
         speaker.gain = target
         log.info("speaker gain %.2f -> %.2f (level=%s)", current, target, level)
@@ -702,12 +712,18 @@ def make_speaker_volume_handler(speaker, journal=None):
             journal.write(J.SPEAKER_VOLUME, previous=current, gain=target, level=key)
         return {
             "ok": True,
-            "volume_percent": round(target * 100),
-            "previous_percent": round(current * 100),
+            "volume_percent": _percent(target),
+            "previous_percent": _percent(current),
             "at_max": target >= ALSA_MAX_GAIN,
             "at_min": target <= V.MIN_GAIN,
             "clipping_risk": target > 5.5,
         }
+
+    def _is_percent_number(k: str) -> bool:
+        try:
+            return float(k) > 3.0
+        except ValueError:
+            return False
 
     return {"set_volume": set_volume}
 

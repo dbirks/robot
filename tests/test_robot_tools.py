@@ -366,3 +366,21 @@ def test_restore_hardware_volume_parses_hw_card(monkeypatch):
     assert calls == [["amixer", "-c", "0", "set", "PCM", "100%"]]
     _restore_hardware_volume("Reachy Mini Audio Analog Stereo")
     assert len(calls) == 1  # PipeWire names have no hw: card: untouched
+
+
+def test_set_volume_reports_percent_of_ceiling(journal):
+    from shell.robot_tools import make_speaker_volume_handler
+
+    class FakeSpeaker:
+        gain = 5.0
+
+    speaker = FakeSpeaker()
+    handler = make_speaker_volume_handler(speaker, journal=journal)["set_volume"]
+    # Default gain 5.0 of the 6.0 ceiling reads as 83%, never 500%.
+    assert handler(level="current")["volume_percent"] == 83
+    result = handler(level="80%")
+    assert result["volume_percent"] == 80
+    assert speaker.gain == pytest.approx(4.8)
+    result = handler(level="100")
+    assert result["volume_percent"] == 100 and result["at_max"] is True
+    assert handler(level="bogus")["ok"] is False
