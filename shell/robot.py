@@ -47,39 +47,54 @@ class RobotLink:
         wireless unit, whose camera only exists behind the daemon)."""
         return getattr(self.mini, "media", None) if self.mini is not None else None
 
-    def connect(self) -> bool:
-        """Best effort; returns whether a robot is attached. Never raises."""
-        try:
-            from reachy_mini import ReachyMini
+    def connect(self, attempts: int = 10, retry_delay_s: float = 3.0) -> bool:
+        """Best effort; returns whether a robot is attached. Never raises.
 
-            # Always no_media: this process owns audio (ADR 0002) and the
-            # daemon releases camera/mic for direct access. On the wireless
-            # unit the CSI camera only exists behind the daemon's IPC
-            # socket, so shell/camera.py reads it with a GStreamer
-            # unixfdsrc pipeline (GstIpcGrabber) after POSTing
-            # /api/media/acquire - the SDK's LOCAL backend also grabs
-            # audio via GStreamer and fights the ALSA owners.
-            self.mini = ReachyMini(
-                host=self.config.reachy_host,
-                media_backend="no_media",
-                timeout=self.timeout_s,
-            )
-            log.info("connected to Reachy Mini daemon at %s", self.config.reachy_host)
-            # The wireless daemon boots with --no-wake-up-on-start, so its
-            # motor control sits Disabled until something enables it (the
-            # face stays folded and `ready` stays false). Enable it here,
-            # best effort: a daemon that already wakes itself (USB Lite)
-            # just re-asserts Enabled. Never raises.
+        Retries: on a cold boot the shell (user unit) can start seconds
+        before the daemon (system service) accepts connections, and a
+        single failed attempt used to leave the robot unconnected (and
+        its motors disabled) for the whole session."""
+        last_error: Exception | None = None
+        for attempt in range(1, attempts + 1):
             try:
-                import requests
+                from reachy_mini import ReachyMini
 
-                r = requests.post(f"{self.daemon_url}/api/motors/set_mode/enabled", timeout=5.0)
-                log.info("motor mode enabled: %s", r.text[:80])
+                # Always no_media: this process owns audio (ADR 0002) and the
+                # daemon releases camera/mic for direct access. On the wireless
+                # unit the CSI camera only exists behind the daemon's IPC
+                # socket, so shell/camera.py reads it with a GStreamer
+                # unixfdsrc pipeline (GstIpcGrabber) after POSTing
+                # /api/media/acquire - the SDK's LOCAL backend also grabs
+                # audio via GStreamer and fights the ALSA owners.
+                self.mini = ReachyMini(
+                    host=self.config.reachy_host,
+                    media_backend="no_media",
+                    timeout=self.timeout_s,
+                )
+                log.info("connected to Reachy Mini daemon at %s", self.config.reachy_host)
+                # The wireless daemon boots with --no-wake-up-on-start, so its
+                # motor control sits Disabled until something enables it (the
+                # face stays folded and `ready` stays false). Enable it here,
+                # best effort: a daemon that already wakes itself (USB Lite)
+                # just re-asserts Enabled. Never raises.
+                try:
+                    import requests
+
+                    r = requests.post(f"{self.daemon_url}/api/motors/set_mode/enabled", timeout=5.0)
+                    log.info("motor mode enabled: %s", r.text[:80])
+                except Exception as e:
+                    log.warning("motor enable failed: %r", e)
+                break
             except Exception as e:
-                log.warning("motor enable failed: %r", e)
-        except Exception as e:
-            self.mini = None
-            log.warning("Reachy Mini not connected (%r); robot tools will report it", e)
+                last_error = e
+                self.mini = None
+                if attempt < attempts:
+                    log.warning("daemon not ready (attempt %d/%d: %r); retrying", attempt, attempts, e)
+                    import time
+
+                    time.sleep(retry_delay_s)
+        else:
+            log.warning("Reachy Mini not connected (%r); robot tools will report it", last_error)
         if self.journal is not None:
             self.journal.write(J.ROBOT_CONNECTION, connected=self.connected, host=self.config.reachy_host)
         return self.connected

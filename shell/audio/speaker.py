@@ -24,6 +24,28 @@ from ..journal import JournalLike
 PRIORITY = {"tts": 0, "ack": 1, "sound": 2}
 
 
+def _restore_hardware_volume(device_name: str) -> None:
+    """Set the ALSA card's PCM to 100% when the device is a direct
+    ``hw:N,M`` (the wireless unit's card boots at 62% / -23 dB, and the
+    shell's software gain alone can't compensate). Best effort: no-op
+    for PipeWire-named devices or when amixer is missing."""
+    import re
+    import subprocess
+
+    match = re.search(r"\(hw:(\d+),", device_name or "")
+    if not match:
+        return
+    try:
+        subprocess.run(
+            ["amixer", "-c", match.group(1), "set", "PCM", "100%"],
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 @dataclass
 class _Chunk:
     generation: int
@@ -127,6 +149,7 @@ class SpeakerOwner:
             info = sd.query_devices(self.device, "output")
             if int(info.get("max_output_channels", 1)) >= 2:
                 channels = 2
+            _restore_hardware_volume(info.get("name", ""))
         except Exception:
             channels = 1
         self._stream = sd.OutputStream(

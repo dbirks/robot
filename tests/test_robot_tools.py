@@ -34,7 +34,7 @@ def no_daemon(monkeypatch):
 
 def test_robot_absent_degrades(no_daemon, journal):
     robot = RobotLink(journal)
-    assert robot.connect() is False
+    assert robot.connect(attempts=1) is False
     assert robot.connected is False
     assert journal.find("robot.connection") == [{"connected": False, "host": robot.config.reachy_host}]
     robot.disconnect()  # no-op, no raise
@@ -42,7 +42,7 @@ def test_robot_absent_degrades(no_daemon, journal):
 
 def test_motion_tools_say_not_connected(no_daemon, tmp_path):
     robot = RobotLink()
-    robot.connect()
+    robot.connect(attempts=1)
     tools, handlers = build_handlers(robot, FakeCamera(None), data_dir=tmp_path)
     names = {t["function"]["name"] for t in tools}
     for name in ("look_left", "nod", "shake_head", "play_emotion", "peekaboo", "go_to_sleep"):
@@ -313,7 +313,7 @@ def test_robot_connect_enables_motors(monkeypatch, journal):
         text = '{"status": "ok"}'
 
     robot = RobotLink(journal)
-    assert robot.connect() is True
+    assert robot.connect(attempts=1) is True
     assert calls[0] == ("connect", {"host": robot.config.reachy_host, "media_backend": "no_media", "timeout": 5.0})
     assert calls[1] == ("post", f"{robot.daemon_url}/api/motors/set_mode/enabled")
 
@@ -333,3 +333,36 @@ def test_set_volume_changes_gain_and_journals(journal):
     # A read request changes nothing and writes no event.
     assert handler(level="current")["changed"] is False
     assert len(journal.find("speaker.volume")) == 1
+
+
+def test_robot_connect_retries_until_daemon_ready(monkeypatch, journal):
+    import reachy_mini
+
+    from shell.robot import RobotLink
+
+    attempts = {"n": 0}
+
+    class FlakyMini:
+        def __init__(self, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise ConnectionError("daemon not up yet")
+
+    monkeypatch.setattr(reachy_mini, "ReachyMini", FlakyMini)
+    import requests
+
+    monkeypatch.setattr(requests, "post", lambda url, timeout=None: _FakeResp())
+    robot = RobotLink(journal)
+    assert robot.connect(attempts=5, retry_delay_s=0) is True
+    assert attempts["n"] == 3
+
+
+def test_restore_hardware_volume_parses_hw_card(monkeypatch):
+    from shell.audio.speaker import _restore_hardware_volume
+
+    calls = []
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: calls.append(a[0]) or None)
+    _restore_hardware_volume("Reachy Mini Audio: USB Audio (hw:0,0)")
+    assert calls == [["amixer", "-c", "0", "set", "PCM", "100%"]]
+    _restore_hardware_volume("Reachy Mini Audio Analog Stereo")
+    assert len(calls) == 1  # PipeWire names have no hw: card: untouched
