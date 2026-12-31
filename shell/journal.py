@@ -84,6 +84,7 @@ FACE_PRESENT = "face.present"  # a qualified, looked-at face exists; no identity
 GREETER_FIRED = "greeter.fired"  # kind=solo|group, dwell, bearing, bbox share
 GREETER_SUPPRESSED = "greeter.suppressed"  # reason= why a dwelled face got no hello
 
+SPEAKER_VOLUME = "speaker.volume"  # set_volume changed gain: previous, gain, level
 MODEL_LOADED = "model.loaded"
 SYSTEM_RESOURCE_SAMPLE = "system.resource_sample"
 

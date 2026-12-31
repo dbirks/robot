@@ -663,7 +663,7 @@ def make_motion_handlers(
     }
 
 
-def make_speaker_volume_handler(speaker):
+def make_speaker_volume_handler(speaker, journal=None):
     """Adjust ``SpeakerOwner.gain`` directly (fixes direct ALSA hw:N,M where
     ``wpctl @DEFAULT_SINK@`` changes the laptop speakers instead of Reachy)."""
     from . import volume as V
@@ -696,6 +696,10 @@ def make_speaker_volume_handler(speaker):
             target = V.clamp_gain(parsed, ceiling=ALSA_MAX_GAIN)
         speaker.gain = target
         log.info("speaker gain %.2f -> %.2f (level=%s)", current, target, level)
+        if journal is not None:
+            from . import journal as J
+
+            journal.write(J.SPEAKER_VOLUME, previous=current, gain=target, level=key)
         return {
             "ok": True,
             "volume_percent": round(target * 100),
@@ -985,6 +989,7 @@ def build_handlers(
     follower=None,
     speaker=None,
     voice=None,
+    journal=None,
 ) -> tuple[list[dict], dict]:
     """(TOOLS, handlers) for the router. Never raises: a missing robot SDK or
     legacy package still yields a running shell with fewer tools."""
@@ -1004,7 +1009,7 @@ def build_handlers(
     handlers.update(make_motion_handlers(robot, motion, play_sound=play_sound, follower=follower))
     handlers.update(make_web_handlers())
     if speaker is not None:
-        handlers.update(make_speaker_volume_handler(speaker))
+        handlers.update(make_speaker_volume_handler(speaker, journal=journal))
     if voice is not None:
         # voice = (get_voice, set_voice) bound to the MiniCPM client in
         # shell/__main__.py; only MiniCPM mode passes it, so the s2s stack

@@ -212,6 +212,7 @@ async def amain(cfg: ShellConfig) -> None:
         follower=follower,
         speaker=speaker if use_minicpm else None,
         voice=(_get_voice, _set_voice) if use_minicpm else None,
+        journal=journal,
     )
     exclude = cfg.tools_exclude
     if use_minicpm and not cfg.tools_include and not cfg.tools_exclude:

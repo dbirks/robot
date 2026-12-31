@@ -294,6 +294,7 @@ def test_learn_face_picks_largest_unrecognized_not_largest_overall(tmp_path):
 
 def test_robot_connect_enables_motors(monkeypatch, journal):
     import reachy_mini
+
     from shell.robot import RobotLink
 
     calls = []
@@ -306,9 +307,7 @@ def test_robot_connect_enables_motors(monkeypatch, journal):
 
     import requests
 
-    monkeypatch.setattr(
-        requests, "post", lambda url, timeout=None: calls.append(("post", url)) or _FakeResp()
-    )
+    monkeypatch.setattr(requests, "post", lambda url, timeout=None: calls.append(("post", url)) or _FakeResp())
 
     class _FakeResp:
         text = '{"status": "ok"}'
@@ -317,3 +316,20 @@ def test_robot_connect_enables_motors(monkeypatch, journal):
     assert robot.connect() is True
     assert calls[0] == ("connect", {"host": robot.config.reachy_host, "media_backend": "no_media", "timeout": 5.0})
     assert calls[1] == ("post", f"{robot.daemon_url}/api/motors/set_mode/enabled")
+
+
+def test_set_volume_changes_gain_and_journals(journal):
+    from shell.robot_tools import make_speaker_volume_handler
+
+    class FakeSpeaker:
+        gain = 5.0
+
+    speaker = FakeSpeaker()
+    handler = make_speaker_volume_handler(speaker, journal=journal)["set_volume"]
+    result = handler(level="louder")
+    assert result["ok"] is True
+    assert speaker.gain == pytest.approx(5.6)  # 5.0 * 1.12 (STEPS["louder"])
+    assert journal.find("speaker.volume") == [{"previous": 5.0, "gain": 5.6, "level": "louder"}]
+    # A read request changes nothing and writes no event.
+    assert handler(level="current")["changed"] is False
+    assert len(journal.find("speaker.volume")) == 1
