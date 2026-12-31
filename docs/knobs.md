@@ -111,7 +111,8 @@ file key that fills the same field when the process variable is unset or empty.
 | `MINICPM_FACE_GREET` | `shell/config.py` `minicpm_face_greet` (`_bool_env`) | background local face recognition (`shell/vision/face_greeter.py`) sending `input.standalone_event` greetings; inert until `data/known_faces.json` has >= 1 face | `1` (true) | — |
 | `MINICPM_FACE_GREET_INTERVAL_S` | `shell/config.py` `minicpm_face_greet_interval_s` | seconds between face-greeter checks on `camera_stream.latest()` | `2.0` | — |
 | `MINICPM_FACE_GREET_COOLDOWN_S` | `shell/config.py` `minicpm_face_greet_cooldown_s` | per-person cooldown between proactive greetings | `120.0` | — |
-| `REACHY_SPEAKER_GAIN` | `shell/config.py` `speaker_gain` | software gain multiplier applied in `SpeakerOwner` for direct ALSA `minicpm` mode (where `wpctl @DEFAULT_SINK@` misses Reachy); `set_volume` adjusts it live | `5.0` | — |
+| `REACHY_SPEAKER_GAIN` | `shell/config.py` `speaker_gain` | software gain multiplier applied in `SpeakerOwner` for direct ALSA `minicpm` mode (where `wpctl @DEFAULT_SINK@` misses Reachy); `set_volume` adjusts it live | `6.5` | — |
+| `REACHY_SPEAKER_GAIN_MAX` | `shell/config.py` `speaker_gain_max` | ceiling for `set_volume` (100% of its scale); hardware PCM is pinned at 100% by `SpeakerOwner.open` | `8.0` | — |
 | `REACHY_LOCATION` | `shell/robot_tools.py` `make_web_handlers` | optional default city/state for `get_weather` (empty = `wttr.in` IP auto-detect) | unset | — |
 | `SEARXNG_URL` | `shell/robot_tools.py` `make_web_handlers` | optional self-hosted SearXNG base URL (`format=json`) tried first for `web_search`; falls back to `ddgs` (`brave`/`bing`/`auto`) | unset | — |
 

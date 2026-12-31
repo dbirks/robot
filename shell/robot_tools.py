@@ -663,16 +663,16 @@ def make_motion_handlers(
     }
 
 
-def make_speaker_volume_handler(speaker, journal=None):
+def make_speaker_volume_handler(speaker, journal=None, gain_max: float = 8.0):
     """Adjust ``SpeakerOwner.gain`` directly (fixes direct ALSA hw:N,M where
     ``wpctl @DEFAULT_SINK@`` changes the laptop speakers instead of Reachy)."""
     from . import volume as V
 
-    # hayley-long peaks around 0.12-0.16 (-16 to -18 dBFS), ~5-6x quieter than
-    # the old Qwen3-TTS stream (-1.94 dBFS), so 5.0x lands cleanly near 0.6-0.8.
-    # Reported as a plain 0-100% of this ceiling (hardware PCM is pinned at
-    # 100% by SpeakerOwner.open), so "500%" never appears to the model.
-    ALSA_MAX_GAIN = 6.0
+    # Hayley's peaks sit around 0.12-0.16 (-16 to -18 dBFS), ~5-6x quieter
+    # than the old Qwen3-TTS stream. Reported as a plain 0-100% of the
+    # ceiling (hardware PCM is pinned at 100% by SpeakerOwner.open), so
+    # "500%" never appears to the model.
+    ALSA_MAX_GAIN = float(gain_max)
 
     def _percent(gain: float) -> int:
         return round(gain / ALSA_MAX_GAIN * 100)
@@ -716,7 +716,7 @@ def make_speaker_volume_handler(speaker, journal=None):
             "previous_percent": _percent(current),
             "at_max": target >= ALSA_MAX_GAIN,
             "at_min": target <= V.MIN_GAIN,
-            "clipping_risk": target > 5.5,
+            "clipping_risk": target > 0.92 * ALSA_MAX_GAIN,
         }
 
     def _is_percent_number(k: str) -> bool:
@@ -1006,6 +1006,7 @@ def build_handlers(
     speaker=None,
     voice=None,
     journal=None,
+    gain_max: float = 8.0,
 ) -> tuple[list[dict], dict]:
     """(TOOLS, handlers) for the router. Never raises: a missing robot SDK or
     legacy package still yields a running shell with fewer tools."""
@@ -1025,7 +1026,7 @@ def build_handlers(
     handlers.update(make_motion_handlers(robot, motion, play_sound=play_sound, follower=follower))
     handlers.update(make_web_handlers())
     if speaker is not None:
-        handlers.update(make_speaker_volume_handler(speaker, journal=journal))
+        handlers.update(make_speaker_volume_handler(speaker, journal=journal, gain_max=gain_max))
     if voice is not None:
         # voice = (get_voice, set_voice) bound to the MiniCPM client in
         # shell/__main__.py; only MiniCPM mode passes it, so the s2s stack

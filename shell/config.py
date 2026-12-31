@@ -358,7 +358,11 @@ class ShellConfig:
     preroll_seconds: float = 1.0
     mic_device: str | None = field(default_factory=lambda: _env("REACHY_MIC", "") or None)
     speaker_device: str | None = field(default_factory=lambda: _env("REACHY_SPEAKER", "") or None)
-    speaker_gain: float = field(default_factory=lambda: float(_env("REACHY_SPEAKER_GAIN", "5.0")))
+    speaker_gain: float = field(default_factory=lambda: float(_env("REACHY_SPEAKER_GAIN", "6.5")))
+    # Ceiling for set_volume: 100% of the tool's scale. 8.0 puts Hayley's
+    # 0.12-0.16 peaks at 0.96-1.28 (mild peak clipping only); the hardware
+    # PCM is pinned at 100% by SpeakerOwner.open.
+    speaker_gain_max: float = field(default_factory=lambda: float(_env("REACHY_SPEAKER_GAIN_MAX", "8.0")))
 
     # Motion (shell/motion): one control loop; 50 Hz matches the daemon's
     # own control loop. Lower it if CPU is tight (ADR 0006).

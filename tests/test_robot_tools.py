@@ -376,11 +376,11 @@ def test_set_volume_reports_percent_of_ceiling(journal):
 
     speaker = FakeSpeaker()
     handler = make_speaker_volume_handler(speaker, journal=journal)["set_volume"]
-    # Default gain 5.0 of the 6.0 ceiling reads as 83%, never 500%.
-    assert handler(level="current")["volume_percent"] == 83
+    # Default gain 5.0 of the 8.0 ceiling reads as 62%, never 500%.
+    assert handler(level="current")["volume_percent"] == 62
     result = handler(level="80%")
     assert result["volume_percent"] == 80
-    assert speaker.gain == pytest.approx(4.8)
+    assert speaker.gain == pytest.approx(6.4)
     result = handler(level="100")
     assert result["volume_percent"] == 100 and result["at_max"] is True
     assert handler(level="bogus")["ok"] is False
