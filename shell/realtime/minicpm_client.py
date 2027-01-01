@@ -42,6 +42,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import numpy as np
 
 from .. import journal as J
+from ..conversation import normalize_utterance
 from ..tools import TOOL_TIMEOUT_S
 from .client import ORIGIN_USER, TIMEOUT_MESSAGE
 
@@ -64,6 +65,38 @@ DEFAULT_VOICE = "hayley"
 DEFAULT_CAMERA_STALE_S = 10.0
 DEFAULT_CAMERA_PROBE_S = 1.5
 MAX_SEEN_TOOL_CALLS = 512
+# SGLang-Omni's map.realtime bridge rejects input.tool_result payloads whose
+# content exceeds 3,000 characters ("function call output exceeds 3000 characters").
+MAX_TOOL_RESULT_CHARS = 2800
+DEFAULT_TOOL_REPEAT_LIMIT = 4
+DEFAULT_TOOL_REPEAT_WINDOW_S = 8.0
+DEFAULT_TOOL_BURST_LIMIT = 8
+DEFAULT_TOOL_BURST_WINDOW_S = 10.0
+DEFAULT_PHRASE_REPEAT_LIMIT = 3
+DEFAULT_PHRASE_REPEAT_WINDOW_S = 60.0
+UTTERANCE_GAP_S = 3.0
+UTTERANCE_MAX_WORDS = 24
+
+
+def format_tool_result_content(result: Any, *, max_chars: int = MAX_TOOL_RESULT_CHARS) -> tuple[str, int]:
+    """Serialize a tool result to JSON guaranteed to fit within ``max_chars``."""
+    raw = json.dumps(result, default=str)
+    orig_len = len(raw)
+    if orig_len <= max_chars:
+        return raw, orig_len
+    base: dict[str, Any] = {"truncated": True}
+    if isinstance(result, dict):
+        for k in ("ok", "action", "backend", "query", "url", "title", "error"):
+            if k in result and isinstance(result[k], (bool, int, float, str)):
+                val = result[k]
+                base[k] = val[:160] if isinstance(val, str) else val
+    budget = max(64, max_chars - len(json.dumps({**base, "excerpt": ""}, default=str)) - 16)
+    excerpt = raw[:budget]
+    while True:
+        candidate = json.dumps({**base, "excerpt": excerpt + "..."}, default=str)
+        if len(candidate) <= max_chars or len(excerpt) <= 16:
+            return candidate[:max_chars], orig_len
+        excerpt = excerpt[: max(16, len(excerpt) - max(32, len(candidate) - max_chars))]
 
 
 def build_minicpm_url(base_url: str, *, mode: str, model: str = "") -> str:
@@ -264,6 +297,17 @@ class MiniCpmRealtimeClient:
         on_assistant_text: Callable[[str], None] | None = None,
         on_speech_stopped: Callable[[], None] | None = None,
         on_first_audio: Callable[[], None] | None = None,
+        asleep: Callable[[], bool] | None = None,
+        on_sleep_disconnect: Callable[[], Any] | None = None,
+        continuity_instructions: Callable[[str], str] | None = None,
+        on_repeated_speech: Callable[[str], Any] | None = None,
+        max_tool_result_chars: int = MAX_TOOL_RESULT_CHARS,
+        tool_repeat_limit: int = DEFAULT_TOOL_REPEAT_LIMIT,
+        tool_repeat_window_s: float = DEFAULT_TOOL_REPEAT_WINDOW_S,
+        tool_burst_limit: int = DEFAULT_TOOL_BURST_LIMIT,
+        tool_burst_window_s: float = DEFAULT_TOOL_BURST_WINDOW_S,
+        phrase_repeat_limit: int = DEFAULT_PHRASE_REPEAT_LIMIT,
+        phrase_repeat_window_s: float = DEFAULT_PHRASE_REPEAT_WINDOW_S,
         connect=None,
         now: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -301,6 +345,17 @@ class MiniCpmRealtimeClient:
         self.on_assistant_text = on_assistant_text
         self.on_speech_stopped = on_speech_stopped
         self.on_first_audio = on_first_audio
+        self._asleep = asleep
+        self._on_sleep_disconnect = on_sleep_disconnect
+        self._continuity_fn = continuity_instructions
+        self.on_repeated_speech = on_repeated_speech
+        self.max_tool_result_chars = max_tool_result_chars
+        self.tool_repeat_limit = tool_repeat_limit
+        self.tool_repeat_window_s = tool_repeat_window_s
+        self.tool_burst_limit = tool_burst_limit
+        self.tool_burst_window_s = tool_burst_window_s
+        self.phrase_repeat_limit = phrase_repeat_limit
+        self.phrase_repeat_window_s = phrase_repeat_window_s
         self._connect = connect
         self._now = now
 
@@ -327,6 +382,14 @@ class MiniCpmRealtimeClient:
         self._last_jpeg: str | None = None
         self._last_jpeg_t = 0.0
         self._active_turn_count = 0
+        self._session_started_at = 0.0
+        self._last_activity_at = 0.0
+        self._recent_tool_calls: list[tuple[float, str]] = []
+        self._recent_chunks: list[tuple[float, str]] = []
+        self._recent_utterances: list[tuple[float, str, str]] = []
+        self._utterance_parts: list[str] = []
+        self._utterance_last_t = 0.0
+        self._breaker_tripped = False
         self.connected = False
 
     def _instructions(self) -> str:
@@ -353,6 +416,20 @@ class MiniCpmRealtimeClient:
     @property
     def input_mode(self) -> str:
         return self._input_mode
+
+    @property
+    def session_age_s(self) -> float:
+        if not self.connected or not self._session_started_at:
+            return 0.0
+        return max(0.0, self._now() - self._session_started_at)
+
+    @property
+    def idle_s(self) -> float:
+        if self._last_activity_at:
+            return max(0.0, self._now() - self._last_activity_at)
+        if self.connected and self._session_started_at:
+            return max(0.0, self._now() - self._session_started_at)
+        return float("inf")
 
     # ---- ingestion (thread-safe: called from MicOwner callback) ----
 
@@ -439,13 +516,17 @@ class MiniCpmRealtimeClient:
                 self.voice = name
         return True
 
-    def reset_session(self, extra_instructions: str = "") -> None:
+    def reset_session(self, extra_instructions: str | None = None) -> None:
         if self._loop is None:
+            if extra_instructions is not None:
+                self._extra_instructions = extra_instructions
             return
 
         def _do() -> None:
-            self._extra_instructions = extra_instructions
+            if extra_instructions is not None:
+                self._extra_instructions = extra_instructions
             self._origin = ORIGIN_USER
+            self._session_started_at = self._now()
             if self._reset is not None:
                 self._reset.set()
 
@@ -456,7 +537,10 @@ class MiniCpmRealtimeClient:
         if on_loop:
             _do()
         else:
-            self._loop.call_soon_threadsafe(_do)
+            try:
+                self._loop.call_soon_threadsafe(_do)
+            except RuntimeError:
+                pass
 
     # ---- camera ----
 
@@ -503,6 +587,13 @@ class MiniCpmRealtimeClient:
         delay = self.reconnect_s
         while True:
             try:
+                if self._asleep is not None and self._asleep():
+                    while self._asleep():
+                        await asyncio.sleep(0.25)
+                    if self._continuity_fn is not None:
+                        note = self._continuity_fn("sleep_wake")
+                        if note:
+                            self._extra_instructions = note
                 await self._session()
                 delay = self.reconnect_s
             except asyncio.CancelledError:
@@ -529,6 +620,9 @@ class MiniCpmRealtimeClient:
         )
 
     async def _session(self) -> None:
+        # Drop stale pre-connection backlog before probing/connecting so fresh
+        # speech spoken during the handshake is preserved.
+        self._pcm_buf.clear()
         first_frame = await self._probe_camera_frame()
         mode = "omni" if first_frame is not None else "audio"
         self._input_mode = mode
@@ -589,8 +683,15 @@ class MiniCpmRealtimeClient:
         self._spoken_text_buf.clear()
         self._plain_streamed_audio = False
         self._plain_text_buf.clear()
-        # Drop stale pre-connection backlog so we start fresh on live room audio.
-        self._pcm_buf.clear()
+        now = self._now()
+        self._session_started_at = now
+        self._last_activity_at = now
+        self._recent_tool_calls.clear()
+        self._recent_chunks.clear()
+        self._recent_utterances.clear()
+        self._utterance_parts.clear()
+        self._utterance_last_t = 0.0
+        self._breaker_tripped = False
         self.connected = True
         log.info(
             "minicpm connected: session=%s mode=%s fc=%s tools=%d",
@@ -614,17 +715,30 @@ class MiniCpmRealtimeClient:
         if self._reset is not None:
             self._reset.clear()
         resetter = asyncio.create_task(self._reset.wait() if self._reset else asyncio.Event().wait(), name="mcpm-reset")
+        sleeper = asyncio.create_task(self._wait_for_sleep(), name="mcpm-sleep")
         try:
-            done, _ = await asyncio.wait({sender, receiver, resetter}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                {sender, receiver, resetter, sleeper},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             for t in done:
-                if t is not resetter and not t.cancelled() and t.exception():
+                if t not in (resetter, sleeper) and not t.cancelled() and t.exception():
                     raise RuntimeError(f"{t.get_name()} failed") from t.exception()
             if resetter in done:
                 log.info("minicpm: resetting session")
                 self.journal.write("realtime.session_reset", backend="minicpm-o-5.5")
+            elif sleeper in done:
+                log.info("minicpm: closing session while asleep")
+                self.journal.write(
+                    "realtime.sleep_pause",
+                    backend="minicpm-o-5.5",
+                    session_id=self._session_id,
+                )
+                if self._on_sleep_disconnect is not None:
+                    self._on_sleep_disconnect()
         finally:
             await self._safe_send(ws, {"type": "session.close"})
-            for task in (sender, receiver, resetter):
+            for task in (sender, receiver, resetter, sleeper):
                 task.cancel()
             for task in list(self._tool_tasks):
                 task.cancel()
@@ -679,6 +793,20 @@ class MiniCpmRealtimeClient:
             if keep_open is False:
                 return
 
+    async def _wait_for_sleep(self) -> None:
+        if self._asleep is None:
+            await asyncio.Event().wait()
+            return
+        while True:
+            if self._asleep():
+                deadline = self._now() + 1.5
+                while self._tool_tasks and self._now() < deadline:
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.35)
+                if self._asleep():
+                    return
+            await asyncio.sleep(0.2)
+
     async def _safe_send(self, ws, msg: dict) -> None:
         try:
             await ws.send(json.dumps(msg))
@@ -702,6 +830,8 @@ class MiniCpmRealtimeClient:
         if pcm16.size == 0:
             return False
         ok = self.speaker.enqueue(self._active_gen, "tts", pcm16)
+        if ok:
+            self._last_activity_at = self._now()
         if ok and not self._first_audio_sent:
             self._first_audio_sent = True
             peak = float(np.max(np.abs(pcm16))) / 32768.0
@@ -718,12 +848,100 @@ class MiniCpmRealtimeClient:
                 self.on_first_audio()
         return ok
 
+    def _trip_circuit_breaker(self, *, kind: str, detail: str, count: int) -> None:
+        if self._breaker_tripped:
+            return
+        self._breaker_tripped = True
+        log.warning("minicpm circuit breaker (%s): %r (x%d); rotating session", kind, detail, count)
+        self.journal.write(
+            "realtime.circuit_breaker",
+            backend="minicpm-o-5.5",
+            session_id=self._session_id,
+            kind=kind,
+            detail=detail,
+            count=count,
+        )
+        self.drop_next_response(within_s=2.5)
+        note = self._continuity_fn(f"circuit_breaker:{kind}") if self._continuity_fn is not None else None
+        self.reset_session(note)
+
+    def _check_tool_loop(self, name: str, args: dict) -> bool:
+        now = self._now()
+        self._last_activity_at = now
+        horizon = max(self.tool_repeat_window_s, self.tool_burst_window_s)
+        self._recent_tool_calls = [(t, s) for t, s in self._recent_tool_calls if now - t <= horizon]
+        sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+        self._recent_tool_calls.append((now, sig))
+        same_count = sum(1 for t, s in self._recent_tool_calls if now - t <= self.tool_repeat_window_s and s == sig)
+        if same_count >= self.tool_repeat_limit:
+            self._trip_circuit_breaker(kind="tool_loop", detail=name, count=same_count)
+            return True
+        burst_count = sum(1 for t, _ in self._recent_tool_calls if now - t <= self.tool_burst_window_s)
+        if burst_count >= self.tool_burst_limit:
+            self._trip_circuit_breaker(kind="tool_burst", detail=name, count=burst_count)
+            return True
+        return False
+
+    def _check_completed_utterance(self, utterance: str, now: float) -> bool:
+        norm = normalize_utterance(utterance)
+        if len(norm.split()) < 3 or len(norm) < 12:
+            return False
+        self._recent_utterances = [
+            (t, n, raw) for t, n, raw in self._recent_utterances if now - t <= self.phrase_repeat_window_s
+        ]
+        self._recent_utterances.append((now, norm, utterance))
+        tail = self._recent_utterances[-self.phrase_repeat_limit :]
+        consecutive = len(tail) >= self.phrase_repeat_limit and all(n == norm for _, n, _ in tail)
+        window_hits = sum(1 for _, n, _ in self._recent_utterances[-5:] if n == norm)
+        if consecutive or window_hits >= self.phrase_repeat_limit:
+            if self.on_repeated_speech is not None:
+                self.on_repeated_speech(utterance)
+            self._trip_circuit_breaker(kind="speech_loop", detail=utterance[:160], count=max(len(tail), window_hits))
+            return True
+        return False
+
+    def _record_spoken_text(self, text: str) -> bool:
+        clean = " ".join(text.strip().split())
+        if not clean:
+            return False
+        now = self._now()
+        self._last_activity_at = now
+
+        chunk_norm = normalize_utterance(clean)
+        if len(chunk_norm.split()) >= 3 and len(chunk_norm) >= 12:
+            self._recent_chunks = [(t, n) for t, n in self._recent_chunks if now - t <= 15.0]
+            self._recent_chunks.append((now, chunk_norm))
+            tail = self._recent_chunks[-self.phrase_repeat_limit :]
+            if len(tail) >= self.phrase_repeat_limit and all(n == chunk_norm for _, n in tail):
+                if self.on_repeated_speech is not None:
+                    self.on_repeated_speech(clean)
+                self._trip_circuit_breaker(kind="speech_loop", detail=clean[:160], count=self.phrase_repeat_limit)
+                return True
+
+        if self._utterance_parts and (now - self._utterance_last_t) > UTTERANCE_GAP_S:
+            prior = " ".join(self._utterance_parts)
+            self._utterance_parts.clear()
+            if self._check_completed_utterance(prior, now):
+                return True
+
+        self._utterance_parts.append(clean)
+        self._utterance_last_t = now
+        stripped = clean.rstrip("\"'”) ")
+        n_words = sum(len(p.split()) for p in self._utterance_parts)
+        if stripped.endswith((".", "!", "?")) or n_words >= UTTERANCE_MAX_WORDS:
+            utterance = " ".join(self._utterance_parts)
+            self._utterance_parts.clear()
+            if self._check_completed_utterance(utterance, now):
+                return True
+        return False
+
     def _finish_spoken_turn(self, text: str, *, reason: str) -> None:
         clean = text.strip()
         if clean:
             self.journal.write(J.RESPONSE_TRANSCRIPT_FINAL, text=clean, reason=reason, backend="minicpm-o-5.5")
             if self.on_assistant_text:
                 self.on_assistant_text(clean)
+            self._record_spoken_text(clean)
         self.journal.write(J.RESPONSE_COMPLETED, status="completed", reason=reason, backend="minicpm-o-5.5")
         if self.on_response_done:
             self.on_response_done("completed")
@@ -771,14 +989,16 @@ class MiniCpmRealtimeClient:
             elif reason == "listen":
                 # Normal end of a spoken chunk when yielding to user; do NOT
                 # cancel queued audio so the tail syllable plays cleanly.
-                if full_text.strip() and self.on_assistant_text:
-                    self.journal.write(
-                        J.RESPONSE_TRANSCRIPT_FINAL,
-                        text=full_text.strip(),
-                        reason=reason,
-                        backend="minicpm-o-5.5",
-                    )
-                    self.on_assistant_text(full_text.strip())
+                if full_text.strip():
+                    if self.on_assistant_text:
+                        self.journal.write(
+                            J.RESPONSE_TRANSCRIPT_FINAL,
+                            text=full_text.strip(),
+                            reason=reason,
+                            backend="minicpm-o-5.5",
+                        )
+                        self.on_assistant_text(full_text.strip())
+                    self._record_spoken_text(full_text.strip())
                 self._spoken_text_buf.clear()
                 self._active_gen = None
                 self._first_audio_sent = False
@@ -803,6 +1023,8 @@ class MiniCpmRealtimeClient:
                 return True
             if not self._remember_tool_call(self._session_id, call_id):
                 self.journal.write("tool.duplicate_ignored", tool=name, call_id=call_id)
+                return True
+            if self._check_tool_loop(name, args):
                 return True
             task = asyncio.create_task(
                 self._run_and_reply_tool(self._session_id, sock, call_id, name, args),
@@ -835,16 +1057,18 @@ class MiniCpmRealtimeClient:
 
         if t == "response.done":
             audio_b64 = ev.get("audio")
+            streamed = self._plain_streamed_audio
+            has_inline_audio = isinstance(audio_b64, str) and bool(audio_b64)
             # Avoid replaying cumulative audio when deltas already streamed it.
-            if not self._plain_streamed_audio and isinstance(audio_b64, str) and audio_b64:
+            if not streamed and has_inline_audio:
                 sr = ev.get("sample_rate")
                 self._enqueue_audio(audio_b64, int(sr) if isinstance(sr, (int, float)) else None)
-            text = (
-                ev.get("text") if isinstance(ev.get("text"), str) and ev.get("text") else "".join(self._plain_text_buf)
-            )
+            ev_text = ev.get("text")
+            text = ev_text if isinstance(ev_text, str) and ev_text else "".join(self._plain_text_buf)
             self._plain_streamed_audio = False
             self._plain_text_buf.clear()
-            self._finish_spoken_turn(text, reason="done")
+            if text.strip() or streamed or has_inline_audio or self._active_gen is not None:
+                self._finish_spoken_turn(text, reason="done")
             return True
 
         if t == "session.closed":
@@ -881,10 +1105,19 @@ class MiniCpmRealtimeClient:
             self.journal.write("tool.result_dropped_stale", tool=name, call_id=call_id)
             return
 
+        content, orig_len = format_tool_result_content(result, max_chars=self.max_tool_result_chars)
+        if orig_len > len(content):
+            self.journal.write(
+                "tool.result_truncated",
+                tool=name,
+                call_id=call_id,
+                original_chars=orig_len,
+                sent_chars=len(content),
+            )
         payload = {
             "type": "input.tool_result",
             "tool_call_id": call_id,
-            "content": json.dumps(result, default=str),
+            "content": content,
         }
         try:
             await ws.send(json.dumps(payload))

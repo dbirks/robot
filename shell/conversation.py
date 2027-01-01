@@ -21,6 +21,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from urllib.parse import urlsplit, urlunsplit
 
 log = logging.getLogger("shell.conversation")
 
@@ -70,6 +71,89 @@ class ConversationMemory:
     @property
     def compacting(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    def start_compaction(self) -> asyncio.Task | None:
+        """Schedule background compaction immediately if uncompacted turns exist."""
+        if self.compacting:
+            return self._task
+        if not self.turns:
+            return None
+        if self.summary is not None and self.summary.covers >= len(self.turns):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        self._task = loop.create_task(self._compact(), name="compaction")
+        return self._task
+
+    def prune_repeated_tail(self, repeated_text: str) -> int:
+        """Strip trailing assistant turns matching a phrase-loop repeat, keeping one clean copy."""
+        target = normalize_utterance(repeated_text)
+        if not target or not self.turns:
+            return 0
+        removed = 0
+        last_ts = self.turns[-1][0]
+        while self.turns and self.turns[-1][1] == "assistant":
+            norm = normalize_utterance(self.turns[-1][2])
+            if norm and (norm == target or norm in target):
+                last_ts = self.turns[-1][0]
+                self.turns.pop()
+                removed += 1
+            else:
+                break
+        if removed > 0:
+            clean = " ".join(repeated_text.strip().split())
+            if clean:
+                self.turns.append((last_ts, "assistant", clean))
+            if self.summary is not None and self.summary.covers > len(self.turns):
+                self.summary = _Summary(
+                    text=self.summary.text,
+                    covers=len(self.turns),
+                    ended_at=self.summary.ended_at,
+                )
+        return removed
+
+    def continuity_note(self, *, reason: str = "rotation", max_recent_chars: int = 360) -> str:
+        """Build a session-continuity note for MiniCPM rotation/wake/recovery without blocking."""
+        if not self.turns and self.summary is None:
+            return ""
+        if self.summary is not None and self.summary.covers >= len(self.turns):
+            s = self.summary
+            self.turns = []
+            self.summary = _Summary(text=s.text, covers=0, ended_at=s.ended_at)
+            self.journal.write(
+                "conversation.reset",
+                reason=reason,
+                compacted=True,
+                idle_s=round(max(0.0, self.clock() - s.ended_at)),
+            )
+            when = time.strftime("%a %d %b %H:%M", time.localtime(s.ended_at))
+            return (
+                f"\n\nEarlier conversation context (up to {when}; use for continuity if the user "
+                f"continues the topic, and do not repeat prior replies unprompted): {s.text}"
+            )
+
+        covered = self.summary.covers if self.summary is not None else 0
+        recent_snippet = _coalesce_recent_turns(self.turns[covered:], max_chars=max_recent_chars)
+        parts: list[str] = []
+        if self.summary is not None and self.summary.text:
+            parts.append(self.summary.text)
+        if recent_snippet:
+            parts.append(f"Most recently: {recent_snippet}")
+        self.start_compaction()
+        self.journal.write(
+            "conversation.reset",
+            reason=reason,
+            compacted=False,
+            pending_turns=len(self.turns) - covered,
+        )
+        if not parts:
+            return ""
+        return (
+            "\n\nEarlier conversation context (use for continuity if the user continues the topic, "
+            f"and do not repeat prior replies unprompted): {' '.join(parts)}"
+        )
 
     def tick(self, engaged: bool) -> str | None:
         """Call periodically on the event loop. Starts compaction when idle;
@@ -137,6 +221,43 @@ class ConversationMemory:
         )
 
 
+def normalize_utterance(text: str) -> str:
+    """Lowercase alphanumeric word normalization for repetition checks."""
+    return " ".join(re.findall(r"[a-z0-9']+", (text or "").lower()))
+
+
+def _coalesce_recent_turns(turns: list[Turn], *, max_chars: int = 360) -> str:
+    """Join consecutive fragments per speaker and return a bounded tail excerpt."""
+    if not turns:
+        return ""
+    merged: list[tuple[str, list[str]]] = []
+    for _, role, text in turns:
+        clean = " ".join(text.strip().split())
+        if not clean:
+            continue
+        if merged and merged[-1][0] == role:
+            merged[-1][1].append(clean)
+        else:
+            merged.append((role, [clean]))
+    lines = [f"{'User' if r == 'user' else 'Reachy'}: {' '.join(chunks)}" for r, chunks in merged]
+    joined = " | ".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    return "..." + joined[-(max_chars - 3) :].lstrip()
+
+
+def minicpm_http_base_url(ws_url: str) -> str:
+    """Derive an OpenAI-compatible HTTP ``/v1`` base URL from a MiniCPM WebSocket URL."""
+    parts = urlsplit((ws_url or "").strip())
+    scheme = {"wss": "https", "ws": "http"}.get(parts.scheme.lower(), parts.scheme or "https")
+    path = parts.path.rstrip("/")
+    if path.endswith("/realtime"):
+        path = path[: -len("/realtime")]
+    if not path:
+        path = "/v1"
+    return urlunsplit((scheme, parts.netloc, path, "", ""))
+
+
 def render_turns(turns: list[Turn]) -> str:
     from .intents import NAME_RE  # the speech recognizer's spellings of "Reachy"
 
@@ -160,17 +281,34 @@ SUMMARY_PROMPT = (
 )
 
 
-async def llm_summarize(base_url: str, model: str, prior: str | None, turns: list[Turn]) -> str:
-    """Summarize via the local llama.cpp chat endpoint (thinking off)."""
+CONTINUITY_SUMMARY_PROMPT = (
+    "Summarize this recent conversation with Reachy, a small desk robot, in 2 to 3 short sentences "
+    "of plain prose so a fresh realtime session knows where the conversation came from. "
+    "Include who was present if named, any lasting preferences or facts mentioned, and the most "
+    "recent topic or activity. Do NOT include repeated phrases, errors, or promises to follow up."
+)
+
+
+async def llm_summarize(
+    base_url: str,
+    model: str,
+    prior: str | None,
+    turns: list[Turn],
+    *,
+    api_key: str = "",
+    prompt: str = SUMMARY_PROMPT,
+) -> str:
+    """Summarize via an OpenAI-compatible chat endpoint (thinking off)."""
     import httpx
 
     body = (f"Summary of what came before:\n{prior}\n\n" if prior else "") + "Conversation:\n" + render_turns(turns)
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(timeout=120.0, headers=headers) as client:
         r = await client.post(
             f"{base_url.rstrip('/')}/chat/completions",
             json={
                 "model": model,
-                "messages": [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": body}],
+                "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": body}],
                 "max_tokens": 200,
                 "temperature": 0.2,
                 "chat_template_kwargs": {"enable_thinking": False},

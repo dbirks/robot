@@ -34,7 +34,15 @@ from .audio.xmos_tuning import XmosTuner
 from .audio.xmos_watchdog import XmosWatchdog, reboot_xmos
 from .camera import CameraGrabber, CameraStream, RpicamGrabber
 from .config import DEFAULT_MINICPM_INSTRUCTIONS, MINICPM_DEFAULT_EXCLUDES, REACHY_ENV_VAR, ShellConfig
-from .conversation import ConversationMemory, Turn, llm_extract_facts, llm_summarize
+from .conversation import (
+    CONTINUITY_SUMMARY_PROMPT,
+    SUMMARY_PROMPT,
+    ConversationMemory,
+    Turn,
+    llm_extract_facts,
+    llm_summarize,
+    minicpm_http_base_url,
+)
 from .env import EnvError, config_to_dict, load_config, persona_report
 from .intents import is_bare_wake, volume_request, wants_silence, wants_sleep
 from .journal import Journal
@@ -58,6 +66,10 @@ log = logging.getLogger("shell")
 FORCED_END_SILENCE_S = 1.5
 REPLY_WAIT_S = 30.0  # longest we keep attention waiting on one reply
 WAKE_ACK_WAIT_S = 1.5  # quiet after a bare wake word before the "yes?"
+# Rotate full-duplex MiniCPM sessions before KV cache hits the ~30 min degradation
+# cliff (measured 2027-01-01: repetition/tool loops started at 31-111 min).
+MINICPM_MAX_SESSION_AGE_S = 1200.0
+MINICPM_ROTATE_QUIET_S = 20.0
 
 FactExtractor = Callable[[list[Turn]], Awaitable[list[str]]]
 FactSaver = Callable[[str], None]
@@ -295,9 +307,27 @@ async def amain(cfg: ShellConfig) -> None:
         speech_open[0] = False
         motion.set_listening(False)
 
+    if use_minicpm and not os.environ.get("LLM_BASE_URL", "").strip():
+        summary_base_url = minicpm_http_base_url(cfg.minicpm_url)
+        summary_model = os.environ.get("LLM_MODEL", "").strip() or "auto"
+        summary_api_key = os.environ.get(cfg.minicpm_api_key_env, "").strip()
+        summary_prompt = CONTINUITY_SUMMARY_PROMPT
+    else:
+        summary_base_url = cfg.llm_base_url
+        summary_model = cfg.llm_model
+        summary_api_key = ""
+        summary_prompt = SUMMARY_PROMPT
+
     memory = ConversationMemory(
         journal,
-        lambda prior, turns: llm_summarize(cfg.llm_base_url, cfg.llm_model, prior, turns),
+        lambda prior, turns: llm_summarize(
+            summary_base_url,
+            summary_model,
+            prior,
+            turns,
+            api_key=summary_api_key,
+            prompt=summary_prompt,
+        ),
         compact_after_s=cfg.compact_after_s,
         reset_after_s=cfg.reset_after_s,
         extract_facts=extract_facts,
@@ -455,6 +485,10 @@ async def amain(cfg: ShellConfig) -> None:
             on_response_done=on_response_done,
             on_assistant_text=lambda text: memory.add("assistant", text),
             on_first_audio=lambda: motion.set_thinking(False),
+            asleep=lambda: sleep.sleeping,
+            on_sleep_disconnect=lambda: memory.start_compaction(),
+            continuity_instructions=lambda reason: memory.continuity_note(reason=reason),
+            on_repeated_speech=memory.prune_repeated_tail,
         )
         voice_holder["client"] = client
         if cfg.minicpm_camera:
@@ -567,7 +601,6 @@ async def amain(cfg: ShellConfig) -> None:
             # interruption directly alongside Reachy's XMOS hardware AEC.
             asleep = sleep.sleeping
             if asleep:
-                client.feed(silence.setdefault(len(pcm), bytes(len(pcm))))
                 if kws is not None:
                     for hit in kws.process(pcm):
                         wake_up(f"kws:{hit.keyword}")
@@ -675,7 +708,28 @@ async def amain(cfg: ShellConfig) -> None:
     async def watchdog_sample():
         while True:
             await asyncio.sleep(10.0)
-            if not use_minicpm:
+            if use_minicpm:
+                assert isinstance(client, MiniCpmRealtimeClient)
+                if not sleep.sleeping and client.connected:
+                    busy = speaker.playing or client.idle_s < MINICPM_ROTATE_QUIET_S
+                    if not busy and (
+                        memory.idle_s >= cfg.compact_after_s or client.session_age_s >= MINICPM_MAX_SESSION_AGE_S - 60.0
+                    ):
+                        memory.start_compaction()
+                    quiet_reset_due = (
+                        bool(memory.turns)
+                        and memory.idle_s >= cfg.reset_after_s
+                        and not memory.compacting
+                        and memory.summary is not None
+                        and memory.summary.covers >= len(memory.turns)
+                    )
+                    age_reset_due = (
+                        client.session_age_s >= MINICPM_MAX_SESSION_AGE_S and not busy and not memory.compacting
+                    )
+                    if quiet_reset_due or age_reset_due:
+                        reason = "max_age" if age_reset_due else "idle_compacted"
+                        client.reset_session(memory.continuity_note(reason=reason))
+            else:
                 engaged = lease.active() or speaker.playing
                 note = memory.tick(engaged=engaged)
                 if note is not None:

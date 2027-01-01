@@ -1,6 +1,6 @@
 import asyncio
 
-from shell.conversation import ConversationMemory, render_turns
+from shell.conversation import ConversationMemory, minicpm_http_base_url, render_turns
 
 
 class FakeJournal:
@@ -198,3 +198,60 @@ def test_compaction_mines_new_turns_for_facts_once():
     run(go)
     assert saved == ["The user's wife is named Rachel."] and calls == [2]
     assert "conversation.facts_saved" in mem.journal.events
+
+
+def test_minicpm_http_base_url_derives_chat_endpoint():
+    assert minicpm_http_base_url("wss://llm-collective.e-gineering.com/v1/realtime") == (
+        "https://llm-collective.e-gineering.com/v1"
+    )
+    assert minicpm_http_base_url("ws://127.0.0.1:8066/v1/realtime") == "http://127.0.0.1:8066/v1"
+
+
+def test_prune_repeated_tail_collapses_chunked_phrase_loop():
+    mem, _, _ = make()
+    mem.add("assistant", "Yes, it's a video of a wooden structure.")
+    for _ in range(3):
+        mem.add("assistant", "You can watch the video")
+        mem.add("assistant", "on the TV to see")
+        mem.add("assistant", "how they build it.")
+    removed = mem.prune_repeated_tail("You can watch the video on the TV to see how they build it.")
+    assert removed == 9
+    assert [t[2] for t in mem.turns] == [
+        "Yes, it's a video of a wooden structure.",
+        "You can watch the video on the TV to see how they build it.",
+    ]
+
+
+def test_continuity_note_uses_compacted_summary_and_survives_silent_rotation():
+    mem, clock, calls = make(summary="They were playing Breath of the Wild and discussing shield surfing.")
+
+    async def go():
+        mem.add("assistant", "Jump and hold your shield.")
+        task = mem.start_compaction()
+        assert task is not None
+        await task
+        note1 = mem.continuity_note(reason="sleep_wake")
+        assert "shield surfing" in note1
+        assert mem.turns == []
+        # A subsequent 20-minute max-age silent rotation preserves the prior summary.
+        clock[0] += 1200
+        note2 = mem.continuity_note(reason="max_age")
+        assert "shield surfing" in note2
+
+    run(go)
+    assert len(calls) == 1
+
+
+def test_continuity_note_falls_back_immediately_when_uncompacted():
+    mem, _, calls = make(summary="Compacted later.")
+
+    async def go():
+        mem.add("assistant", "Shoya Revolving Sushi")
+        mem.add("assistant", "is open today.")
+        note = mem.continuity_note(reason="circuit_breaker:speech_loop")
+        assert "Shoya Revolving Sushi is open today." in note
+        assert mem._task is not None
+        await mem._task
+
+    run(go)
+    assert len(calls) == 1
